@@ -2,18 +2,16 @@ import heapq
 
 
 # ==========================
-# 地图状态
+# 地图方向
 # ==========================
 
-UNKNOWN = -1
-WALL = 0
-REVEALED = 1
-EXPLORED = 2
+DIRECTIONS = (
+    (0, -1),
+    (1, 0),
+    (0, 1),
+    (-1, 0)
+)
 
-
-# ==========================
-# A* 路径规划
-# ==========================
 
 class PathPlanner:
 
@@ -30,42 +28,53 @@ class PathPlanner:
         x1, y1 = position
         x2, y2 = goal
 
-        return abs(x1 - x2) + abs(y1 - y2)
+        return (
+            abs(x1 - x2)
+            + abs(y1 - y2)
+        )
 
     # ==========================
-    # 获取可通行的相邻格子
-    # 只允许上下左右移动
+    # 判断是否可以通行
+    # ==========================
+
+    def is_walkable(self, position):
+
+        return self.fog_map.is_navigation_walkable(
+            *position
+        )
+
+    # ==========================
+    # 获取相邻节点
     # ==========================
 
     def get_neighbors(self, position):
 
         x, y = position
 
-        directions = [
-            (0, -1),   # 上
-            (1, 0),    # 右
-            (0, 1),    # 下
-            (-1, 0)    # 左
-        ]
-
         neighbors = []
 
-        for dx, dy in directions:
+        for dx, dy in DIRECTIONS:
 
-            nx = x + dx
-            ny = y + dy
+            neighbor = (
+                x + dx,
+                y + dy
+            )
 
-            if self.fog_map.is_known_walkable(nx, ny):
+            if self.is_walkable(neighbor):
 
-                neighbors.append((nx, ny))
+                neighbors.append(neighbor)
 
         return neighbors
 
     # ==========================
-    # 重建完整路径
+    # 重建路径
     # ==========================
 
-    def reconstruct_path(self, came_from, current):
+    def reconstruct_path(
+        self,
+        came_from,
+        current
+    ):
 
         path = [current]
 
@@ -80,108 +89,42 @@ class PathPlanner:
         return path
 
     # ==========================
-    # A* 搜索算法
+    # A* 路径规划
     # ==========================
 
     def find_path(self, start, goal):
-
-        start = tuple(start)
-        goal = tuple(goal)
-
-        # 检查起点是否可以通行
-        if not self.fog_map.is_known_walkable(*start):
-
+        start, goal = tuple(start), tuple(goal)
+        if not self.is_walkable(start) or not self.is_walkable(goal):
             return None
-
-        # 检查目标是否可以通行
-        if not self.fog_map.is_known_walkable(*goal):
-
-            return None
-
-        # 起点就是目标
-        if start == goal:
-
-            return [start]
-
-        # 优先队列
-        open_set = []
-
-        heapq.heappush(
-            open_set,
-            (
-                self.heuristic(start, goal),
-                0,
-                start
-            )
-        )
-
-        # 记录每个节点的来源
-        came_from = {}
-
-        # 从起点到各节点的实际成本
-        g_score = {
-            start: 0
-        }
-
-        # 开始搜索
-        while open_set:
-
-            _, current_cost, current = heapq.heappop(
-                open_set
-            )
-
-            # 忽略已经过期的队列记录
-            if current_cost > g_score.get(
-                current,
-                float("inf")
-            ):
-
+        physical = self.fog_map.physical_mode
+        initial = (start, getattr(self.fog_map, "heading", 0))
+        queue = [(self.heuristic(start, goal), 0, initial)]
+        costs = {initial: 0}
+        parents = {}
+        while queue:
+            _, cost, state = heapq.heappop(queue)
+            if cost != costs[state]:
                 continue
-
-            # 到达目标
-            if current == goal:
-
-                return self.reconstruct_path(
-                    came_from,
-                    current
-                )
-
-            # 检查相邻节点
-            for neighbor in self.get_neighbors(current):
-
-                # 每移动一个格子，成本为1
-                tentative_g = g_score[current] + 1
-
-                # 找到了更短的路线
-                if tentative_g < g_score.get(
-                    neighbor,
-                    float("inf")
-                ):
-
-                    came_from[neighbor] = current
-
-                    g_score[neighbor] = tentative_g
-
-                    # A* 评估函数
-                    f_score = (
-                        tentative_g
-                        + self.heuristic(neighbor, goal)
-                    )
-
-                    heapq.heappush(
-                        open_set,
-                        (
-                            f_score,
-                            tentative_g,
-                            neighbor
-                        )
-                    )
-
-        # 当前已知地图中不存在完整路线
+            position, heading = state
+            if position == goal:
+                return [p for p,h in self.reconstruct_path(parents,state)]
+            for neighbor in self.get_neighbors(position):
+                direction = DIRECTIONS.index((neighbor[0]-position[0],neighbor[1]-position[1]))
+                delta = (direction-heading)%4
+                # 后退保持原朝向，横向移动需要安全转向
+                if physical and delta in (1,3) and not self.fog_map.can_rotate(position):
+                    continue
+                new_heading = heading if physical and delta == 2 else direction
+                next_state = (neighbor,new_heading)
+                new_cost = cost + 1
+                if new_cost < costs.get(next_state,float('inf')):
+                    costs[next_state] = new_cost
+                    parents[next_state] = state
+                    heapq.heappush(queue,(new_cost+self.heuristic(neighbor,goal),new_cost,next_state))
         return None
 
     # ==========================
-    # 计算路径长度
+    # 路径长度
     # ==========================
 
     def get_path_cost(self, path):
@@ -193,7 +136,7 @@ class PathPlanner:
         return len(path) - 1
 
     # ==========================
-    # 规划前往当前目标的路线
+    # 规划当前目标
     # ==========================
 
     def plan_current_target(self):
@@ -202,22 +145,20 @@ class PathPlanner:
 
         goal = self.fog_map.current_target
 
-        # 当前没有探索目标
         if goal is None:
 
             self.fog_map.set_planned_path(None)
 
-            print("Nenhum objetivo definido.")
-
             return None
 
-        # 使用 A* 搜索路线
-        path = self.find_path(start, goal)
+        path = self.find_path(
+            start,
+            goal
+        )
 
-        # 找不到完整路线
+        self.fog_map.set_planned_path(path)
+
         if path is None:
-
-            self.fog_map.set_planned_path(None)
 
             print(
                 "Não existe um caminho conhecido "
@@ -226,18 +167,38 @@ class PathPlanner:
 
             return None
 
-        # 保存规划结果
-        self.fog_map.set_planned_path(path)
-
         print(f"Posição atual: {start}")
-
         print(f"Objetivo: {goal}")
-
-        print(f"Caminho encontrado: {path}")
+        print(f"Caminho: {path}")
 
         print(
-            f"Custo do caminho: "
-            f"{self.get_path_cost(path)}"
+            f"Custo: {self.get_path_cost(path)}"
         )
 
         return path
+
+    # ==========================
+    # 检查原有路径是否仍然有效
+    # ==========================
+
+    def validate_path(self, path):
+
+        if not path:
+            return False
+
+        for position in path:
+
+            if not self.is_walkable(position):
+
+                return False
+
+        for current, target in zip(
+            path,
+            path[1:]
+        ):
+
+            if self.heuristic(current, target) != 1:
+
+                return False
+
+        return True

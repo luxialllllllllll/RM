@@ -15,9 +15,11 @@ CLUES = {
  'QR16': ('','Contorna a caixa antes de a empurrar.'),
  'QR17': ('','Procura BOX_left perto deste código.'),
 }
+CLUES = {q: {"type": "DIRECTION_HINT" if d else "PUZZLE_HINT", "direction": d, "message": m} for q,(d,m) in CLUES.items()}
+for q,a in {"QR14":"PUSH_FROM_LEFT","QR16":"BYPASS_BOX","QR17":"SEEK_BOX_LEFT"}.items(): CLUES[q]["action"]=a
 def encode(qr):
     if qr not in CLUES: return qr
-    direction,message=CLUES[qr]
+    direction,message=CLUES[qr]["direction"],CLUES[qr]["message"]
     return json.dumps({'id':qr,'direction':direction,'message':message},ensure_ascii=False)
 def decode(data):
     try:
@@ -27,6 +29,7 @@ def decode(data):
     return data if isinstance(data,str) and (data in QR_POSITIONS or data in ('BOX_left','BOX_right')) else None
 def hint_bonus(clues, frontier, start):
     if not clues:return 0
-    direction,_=list(clues.values())[-1]
+    clue=list(clues.values())[-1]
+    direction=clue.get("direction") if isinstance(clue,dict) else clue[0]
     dx,dy=frontier[0]-start[0],frontier[1]-start[1]
     return 3 if {'NORTH':dy<0,'SOUTH':dy>0,'EAST':dx>0,'WEST':dx<0}.get(direction,False) else 0

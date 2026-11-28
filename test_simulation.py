@@ -1,117 +1,87 @@
-import pygame
+try:
+    import pygame
+except ImportError:
+    pygame = None
 
-from maze import MAZE, START, QR_POSITIONS
-from maze import is_walkable
+from maze import (
+    MAZE,
+    START,
+    EXIT,
+    BOX,
+    is_walkable
+)
 
 from fog_map import (
     FogMap,
-    QR_STOP_POSITIONS,
-    UNKNOWN,
-    WALL,
-    REVEALED,
-    EXPLORED
+    QR_STOP_POSITIONS
 )
 
 from exploration import Exploration
+from navigation import Navigation, DIRECTIONS
+from puzzle import Puzzle
+
 
 
 # ==========================
 # 模拟参数
 # ==========================
 
-CELL_SIZE = 23
-
-ROWS = len(MAZE)
-COLS = max(len(row) for row in MAZE)
-
-OFFSET_X = 40
-OFFSET_Y = 45
-
-MAP_WIDTH = COLS * CELL_SIZE
-MAP_HEIGHT = ROWS * CELL_SIZE
-
-WIDTH = MAP_WIDTH + 400
-HEIGHT = MAP_HEIGHT + 100
-
-# 每次移动的时间间隔（毫秒）
 MOVE_INTERVAL = 150
 
-# 模拟传感器探测范围
 SENSOR_RADIUS = 1
 
-# 随机种子
 RANDOM_SEED = 42
 
+MAX_STEPS = 3000
 
-# ==========================
-# 颜色配置
-# ==========================
+# 模拟箱子推动后的坐标
+SIMULATED_BOX_FINAL = (19, 2)
 
-BACKGROUND = (15, 20, 30)
-PANEL = (25, 33, 46)
-
-UNKNOWN_COLOR = (48, 57, 70)
-WALL_COLOR = (8, 11, 16)
-
-REVEALED_COLOR = (147, 197, 253)
-EXPLORED_COLOR = (134, 239, 172)
-
-GRID_COLOR = (65, 75, 90)
-
-WHITE = (240, 240, 240)
-GRAY = (160, 170, 185)
-
-BLUE = (37, 99, 235)
-GREEN = (34, 197, 94)
-YELLOW = (250, 204, 21)
-PURPLE = (192, 132, 252)
-ORANGE = (251, 146, 60)
-RED = (239, 68, 68)
-
-
-# ==========================
-# 模拟系统
-# ==========================
 
 class Simulation:
 
-    def __init__(self):
+    def __init__(self, headless=False):
 
-        pygame.init()
+        self.ui = None
+        if not headless:
+            from ui import GameUI
+            self.ui = GameUI()
 
-        self.screen = pygame.display.set_mode(
-            (WIDTH, HEIGHT)
+        self.fog_map = FogMap(
+            seed=RANDOM_SEED
+        )
+        self.fog_map.register_box(BOX)
+
+        self.exploration = Exploration(
+            self.fog_map
         )
 
-        pygame.display.set_caption(
-            "Thymio - Exploracao Autonoma"
-        )
+        self.navigation = Navigation()
 
-        self.clock = pygame.time.Clock()
+        self.puzzle = Puzzle()
 
-        self.font = pygame.font.SysFont(
-            "Arial", 16
-        )
+        self.state = "SIMULATION"
 
-        self.font_small = pygame.font.SysFont(
-            "Arial", 12
-        )
+        self.finished = False
 
-        self.font_title = pygame.font.SysFont(
-            "Arial", 23, bold=True
-        )
+        self.step_count = 0
 
-        self.font_number = pygame.font.SysFont(
-            "Arial", 26, bold=True
-        )
+        self.last_move = 0
+
+        self.move_interval = MOVE_INTERVAL
+
+        self.single_step = False
 
         self.running = True
 
-        self.reset()
+        self.paused = False
 
+        self.show_full_map = False
+
+        print("Simulação inicializada.")
 
     # ==========================
-    # 初始化模拟状态
+    # 重置模拟
     # ==========================
 
     def reset(self):
@@ -119,837 +89,414 @@ class Simulation:
         self.fog_map = FogMap(
             seed=RANDOM_SEED
         )
+        self.fog_map.register_box(BOX)
 
         self.exploration = Exploration(
             self.fog_map
         )
 
-        self.paused = True
+        self.navigation = Navigation()
 
-        self.show_full_map = False
+        self.puzzle = Puzzle()
 
-        self.move_interval = MOVE_INTERVAL
-
-        self.last_move_time = 0
-
-        self.total_steps = 0
-
-        self.total_replans = 0
-
-        self.status = "Pronto"
-
-        self.last_detected_qr = None
-
-        self.last_unlocked_region = None
+        self.state = "SIMULATION"
 
         self.finished = False
 
-        # 获取初始位置附近的地图
+        self.step_count = 0
+
+        self.last_move = 0
+
+        self.single_step = False
+
+        self.paused = False
+
+        self.ui.paused = False
+
+        self.show_full_map = False
+
+        print("Simulação reiniciada.")
+
+    # ==========================
+    # 模拟传感器观测
+    # ==========================
+
+    def observe(self):
+
         self.fog_map.observe_surroundings(
-            SENSOR_RADIUS
+            radius=SENSOR_RADIUS
         )
 
-        print("Simulação inicializada.")
-
-
     # ==========================
-    # 获取格子的屏幕中心坐标
+    # 模拟识别固定二维码
     # ==========================
 
-    def cell_center(self, position):
-
-        x, y = position
-
-        return (
-            OFFSET_X + x * CELL_SIZE
-            + CELL_SIZE // 2,
-
-            OFFSET_Y + y * CELL_SIZE
-            + CELL_SIZE // 2
-        )
-
-
-    # ==========================
-    # 绘制文字
-    # ==========================
-
-    def draw_text(
-        self,
-        text,
-        x,
-        y,
-        color=WHITE,
-        font=None
-    ):
-
-        if font is None:
-            font = self.font
-
-        surface = font.render(
-            str(text),
-            True,
-            color
-        )
-
-        self.screen.blit(
-            surface,
-            (x, y)
-        )
-
-
-    # ==========================
-    # 检测当前位置的二维码
-    # 模拟实体摄像头扫码
-    # ==========================
-
-    def detect_qr(self):
+    def detect_qrs(self):
 
         position = self.fog_map.robot_position
 
-        detected = None
+        detected = []
 
         for qr_id, stop_position in (
             QR_STOP_POSITIONS.items()
         ):
 
-            if qr_id not in QR_POSITIONS:
-                continue
-
             if position == stop_position:
 
-                detected = qr_id
+                detected.append(qr_id)
 
-                break
-
-        # 离开二维码位置后允许再次识别
-        if detected is None:
-
-            self.last_detected_qr = None
-
-            return False
-
-        # 避免停在原地时重复扫码
-        if detected == self.last_detected_qr:
-
-            return False
-
-        self.last_detected_qr = detected
-
-        # 判断是否首次扫描
-        first_scan = (
-            not self.fog_map.is_qr_scanned(
-                detected
-            )
-        )
-
-        success = self.fog_map.process_qr(
-            detected,
-            robot_position=position
-        )
-
-        if not success:
-            return False
-
-        if self.fog_map.last_reward is not None:
-
-            self.last_unlocked_region = (
-                self.fog_map.last_reward
-            )
-
-        if first_scan:
-
-            self.status = (
-                f"QR encontrado: {detected}"
-            )
-
-        return True
-
+        return detected
 
     # ==========================
-    # 重新规划路线
+    # 模拟识别箱子二维码
     # ==========================
 
-    def replan(self):
+    def detect_box(self):
 
-        self.total_replans += 1
+        if self.puzzle.state != "IDLE":
 
-        path = self.exploration.plan_next_action()
+            return
 
-        if path is None:
+        x, y = self.fog_map.robot_position
 
-            self.status = (
-                "Sem caminhos acessíveis"
+        bx, by = BOX
+
+        distance = (
+            abs(x - bx)
+            + abs(y - by)
+        )
+
+        # 模拟机器人从箱子右侧发现箱子
+        if x > bx and distance <= 2:
+
+            if self.fog_map.get_box_position() == BOX:
+
+                self.fog_map.process_box_qr(
+                    "BOX_right"
+                )
+
+                self.puzzle.scan(
+                    "BOX_right"
+                )
+
+                print(
+                    "Caixa detetada na simulação."
+                )
+
+    # ==========================
+    # 处理二维码
+    # ==========================
+
+    def process_qrs(self):
+
+        for qr_id in self.detect_qrs():
+
+            # 普通二维码只处理一次
+            if (
+                qr_id not in ("QR13", "QR15", "QR17")
+                and self.fog_map.is_qr_scanned(qr_id)
+            ):
+
+                continue
+
+            # 箱子未移动时不能获得钥匙
+            if qr_id == "QR13":
+
+                if not self.fog_map.box_moved:
+
+                    continue
+
+            # 避免重复扫描普通 QR17
+            if (
+                qr_id == "QR17"
+                and self.fog_map.is_qr_scanned(qr_id)
+                and self.puzzle.state != "BYPASS"
+            ):
+
+                continue
+
+            success = self.fog_map.process_qr(
+                qr_id,
+                robot_position=(
+                    self.fog_map.robot_position
+                )
             )
+
+            if not success:
+
+                continue
+
+            if qr_id == "QR13":
+
+                if self.fog_map.obtain_key():
+
+                    self.puzzle.scan("QR13")
+
+            elif qr_id == "QR15":
+                if self.fog_map.has_key:
+                    print("Saída autorizada.")
+                else:
+                    self.fog_map.scanned_qrs.discard("QR15")
+
+            else:
+
+                self.puzzle.scan(qr_id)
+
+    # ==========================
+    # 设置谜题任务目标
+    # ==========================
+
+    def update_puzzle_target(self):
+
+        target = None
+
+        if self.puzzle.state == "BYPASS":
+
+            target = QR_STOP_POSITIONS["QR17"]
+
+        elif self.puzzle.state == "FIND_KEY":
+
+            target = QR_STOP_POSITIONS["QR13"]
+
+        elif self.fog_map.has_key:
+
+            target = EXIT if self.fog_map.is_qr_scanned("QR15") else QR_STOP_POSITIONS["QR15"]
+
+        if target is None:
+
+            return
+
+        if target == self.fog_map.robot_position:
+
+            return
+
+        if self.fog_map.is_known_walkable(*target):
+
+            self.fog_map.set_priority_target(
+                target
+            )
+
+    # ==========================
+    # 模拟推箱子
+    # 注意：不模拟真实物理碰撞
+    # ==========================
+
+    def simulate_puzzle(self):
+
+        state = self.puzzle.get_state()
+
+        # 先从 QR17 停车点移动到箱子左侧，再对准和推动
+        if state == "SEEK_LEFT":
+            bx, by = self.fog_map.get_box_position()
+            contact = (bx - 1, by)
+            if self.fog_map.robot_position != contact:
+                path = self.exploration.planner.find_path(self.fog_map.robot_position, contact)
+                if not path or len(path) < 2:
+                    self.puzzle.state = "ERROR"
+                else:
+                    self.state = "APPROACH_BOX"
+                    self.move(path[1])
+                return True
+            self.navigation.heading = 1
+            self.fog_map.process_box_qr("BOX_left")
+            self.puzzle.scan("BOX_left")
+            self.state = "ALIGN"
+            return True
+
+        if state == "ALIGN":
+            self.puzzle.state = "CHECK_PUSH"
+            self.state = "CHECK_PUSH"
+            return True
+
+        if state == "CHECK_PUSH":
+            self.puzzle.aligned(confirmed=True)
+            self.state = "PUSH"
+            return True
+
+        if state == "PUSH":
+            old = self.fog_map.get_box_position()
+            new = (old[0] + 1, old[1])
+            contact = (old[0] - 1, old[1])
+            if (self.fog_map.robot_position != contact
+                    or self.navigation.heading != 1
+                    or not is_walkable(*new)
+                    or not is_walkable(*old)
+                    or self.fog_map.is_exit_locked(*new)
+                    or self.fog_map.is_dynamic_obstacle(*new)):
+                self.puzzle.state = "ERROR"
+                return True
+            self.fog_map.observe_cell(*new, 1)
+            if not self.fog_map.update_box_position(new):
+                self.puzzle.state = "ERROR"
+                return True
+            if not self.move(old):
+                self.puzzle.state = "ERROR"
+                return True
+            print(f"Empurrão: robô {contact} -> {old}; caixa {old} -> {new}")
+            self.state = "PUSH"
+            if new == SIMULATED_BOX_FINAL:
+                self.puzzle.state = "VERIFY"
+            else:
+                self.fog_map.box_moved = False
+            return True
+
+        if state == "VERIFY":
+            self.puzzle.verify(self.fog_map.get_box_position() == SIMULATED_BOX_FINAL)
+            self.state = self.puzzle.get_state()
+            return True
+
+        if state == "ERROR":
+
+            self.state = "ERROR"
 
             self.finished = True
 
-            self.paused = True
+            print("Erro no puzzle simulado.")
 
-            print(
-                "Exploração terminada: "
-                "sem caminhos acessíveis."
-            )
+            return True
+
+        return False
+
+    # ==========================
+    # 模拟执行一步移动
+    # ==========================
+
+    def move(self, target):
+
+        current = self.fog_map.robot_position
+
+        dx = target[0] - current[0]
+
+        dy = target[1] - current[1]
+
+        if (dx, dy) not in DIRECTIONS:
+
+            self.state = "ERROR"
+
+            self.finished = True
+
+            print("Movimento inválido.")
 
             return False
 
+        # 模拟环境碰撞检测
+        if not is_walkable(*target):
+
+            self.fog_map.observe_cell(
+                *target,
+                0
+            )
+
+            self.fog_map.set_planned_path(None)
+
+            print("Parede detetada.")
+
+            return False
+
+        if self.fog_map.is_exit_locked(*target):
+            return False
+
+        # 检查动态障碍物
+        if self.fog_map.is_dynamic_obstacle(
+            *target
+        ):
+
+            self.fog_map.set_planned_path(None)
+
+            return False
+
+        # 更新模拟机器人朝向
+        self.navigation.heading = (
+            DIRECTIONS.index((dx, dy))
+        )
+
+        success = self.fog_map.update_position(
+            *target
+        )
+
+        if not success:
+
+            return False
+
+        self.step_count += 1
+
+        self.observe()
+
+        self.exploration.check_frontier_reached()
+
+        self.fog_map.check_target_reached()
+
+        print(
+            f"Passo {self.step_count}: "
+            f"{target}"
+        )
+
         return True
 
-
     # ==========================
-    # 执行一次模拟移动
+    # 模拟执行一次决策
     # ==========================
 
     def step(self):
 
         if self.finished:
+
             return
 
-        # 记录当前已知地图
-        before = [
-            row.copy()
-            for row in self.fog_map.known_map
-        ]
+        if self.step_count >= MAX_STEPS:
 
-        # 模拟传感器观测
-        self.fog_map.observe_surroundings(
-            SENSOR_RADIUS
-        )
+            self.finished = True
 
-        # 判断是否发现新的地图信息
-        map_changed = (
-            before != self.fog_map.known_map
-        )
-
-        # 检测当前位置的二维码
-        qr_detected = self.detect_qr()
-
-        # 判断是否到达探索边界
-        frontier_reached = (
-            self.exploration.check_frontier_reached()
-        )
-
-        # 出现新信息时重新规划
-        if (
-            map_changed
-            or qr_detected
-            or frontier_reached
-            or not self.fog_map.planned_path
-        ):
-
-            if not self.replan():
-                return
-
-        # 获取下一步移动位置
-        next_position = (
-            self.exploration.get_next_step()
-        )
-
-        # 当前路线已经执行完毕
-        if next_position is None:
-
-            if not self.replan():
-                return
-
-            next_position = (
-                self.exploration.get_next_step()
-            )
-
-        # 防止机器人在原地无限规划
-        if next_position is None:
-
-            self.status = (
-                "Sem progresso na exploração"
-            )
-
-            self.paused = True
+            self.state = "BLOCKED"
 
             print(
-                "Exploração interrompida: "
-                "sem progresso."
+                "Limite de passos atingido."
             )
 
             return
 
-        # ==========================
-        # 模拟物理环境碰撞检测
-        # 真实地图仅用于模拟环境
-        # ==========================
+        self.observe()
 
-        if not is_walkable(*next_position):
+        self.detect_box()
 
-            self.fog_map.observe_cell(
-                *next_position,
-                WALL
-            )
+        self.process_qrs()
+        if self.fog_map.reach_exit():
+            self.finished = True
+            self.state = "FINISHED"
+            return
 
-            self.fog_map.set_planned_path(
-                None
-            )
+        if self.finished:
 
-            self.status = (
-                "Obstáculo detetado"
+            return
+
+        # 谜题特殊状态优先执行
+        if self.simulate_puzzle():
+
+            return
+
+        self.update_puzzle_target()
+
+        # 使用 A* 或 Frontier
+        path = self.exploration.plan_next_action()
+
+        if not path or len(path) < 2:
+
+            self.state = "BLOCKED"
+
+            self.finished = True
+
+            print(
+                "Não existem caminhos disponíveis."
             )
 
             return
 
-        # 更新机器人实际位置
-        success = self.fog_map.update_position(
-            *next_position
-        )
+        self.state = self.exploration.get_mode()
 
-        if not success:
-
-            self.paused = True
-
-            self.status = "Erro de posição"
-
-            return
-
-        self.total_steps += 1
-
-        # 更新运行状态
-        mode = self.exploration.get_mode()
-
-        if mode == "TARGET":
-
-            self.status = (
-                "A navegar até ao objetivo"
-            )
-
-        elif mode == "FRONTIER":
-
-            self.status = (
-                "A explorar uma fronteira"
-            )
-
-        # 到达新位置后立即检测二维码
-        self.detect_qr()
-
+        self.move(path[1])
 
     # ==========================
-    # 绘制地图坐标
-    # ==========================
-
-    def draw_coordinates(self):
-
-        for x in range(COLS):
-
-            self.draw_text(
-                x,
-                OFFSET_X + x * CELL_SIZE + 5,
-                OFFSET_Y - 20,
-                GRAY,
-                self.font_small
-            )
-
-        for y in range(ROWS):
-
-            self.draw_text(
-                y,
-                OFFSET_X - 25,
-                OFFSET_Y + y * CELL_SIZE + 4,
-                GRAY,
-                self.font_small
-            )
-
-
-    # ==========================
-    # 绘制部分地图
-    # ==========================
-
-    def draw_map(self):
-
-        colors = {
-            UNKNOWN: UNKNOWN_COLOR,
-            WALL: WALL_COLOR,
-            REVEALED: REVEALED_COLOR,
-            EXPLORED: EXPLORED_COLOR
-        }
-
-        for y in range(ROWS):
-
-            for x in range(COLS):
-
-                state = self.fog_map.get_cell(
-                    x, y
-                )
-
-                # 调试模式显示完整地图
-                # 不影响算法掌握的信息
-                if (
-                    self.show_full_map
-                    and state == UNKNOWN
-                ):
-
-                    if is_walkable(x, y):
-
-                        color = (100, 110, 125)
-
-                    else:
-
-                        color = WALL_COLOR
-
-                else:
-
-                    color = colors.get(
-                        state,
-                        UNKNOWN_COLOR
-                    )
-
-                rect = pygame.Rect(
-                    OFFSET_X + x * CELL_SIZE,
-                    OFFSET_Y + y * CELL_SIZE,
-                    CELL_SIZE,
-                    CELL_SIZE
-                )
-
-                pygame.draw.rect(
-                    self.screen,
-                    color,
-                    rect
-                )
-
-                pygame.draw.rect(
-                    self.screen,
-                    GRID_COLOR,
-                    rect,
-                    1
-                )
-
-
-    # ==========================
-    # 绘制机器人历史轨迹
-    # ==========================
-
-    def draw_visited_path(self):
-
-        path = self.fog_map.visited_path
-
-        if len(path) < 2:
-            return
-
-        points = [
-            self.cell_center(position)
-            for position in path
-        ]
-
-        pygame.draw.lines(
-            self.screen,
-            GREEN,
-            False,
-            points,
-            2
-        )
-
-
-    # ==========================
-    # 绘制当前规划路线
-    # ==========================
-
-    def draw_planned_path(self):
-
-        path = self.fog_map.planned_path
-
-        if len(path) < 2:
-            return
-
-        current = self.fog_map.robot_position
-
-        # 只显示尚未执行的路线
-        if current in path:
-
-            index = path.index(current)
-
-            path = path[index:]
-
-        if len(path) < 2:
-            return
-
-        points = [
-            self.cell_center(position)
-            for position in path
-        ]
-
-        pygame.draw.lines(
-            self.screen,
-            BLUE,
-            False,
-            points,
-            4
-        )
-
-
-    # ==========================
-    # 绘制探索边界
-    # ==========================
-
-    def draw_frontiers(self):
-
-        frontiers = (
-            self.exploration.find_frontiers()
-        )
-
-        for position in frontiers:
-
-            center = self.cell_center(
-                position
-            )
-
-            pygame.draw.circle(
-                self.screen,
-                ORANGE,
-                center,
-                4
-            )
-
-        # 高亮当前选择的探索边界
-        frontier = (
-            self.exploration.current_frontier
-        )
-
-        if frontier is not None:
-
-            center = self.cell_center(
-                frontier
-            )
-
-            pygame.draw.circle(
-                self.screen,
-                ORANGE,
-                center,
-                10,
-                3
-            )
-
-
-    # ==========================
-    # 绘制二维码
-    # ==========================
-
-    def draw_qrs(self):
-
-        for qr_id, position in (
-            QR_POSITIONS.items()
-        ):
-
-            scanned = (
-                self.fog_map.is_qr_scanned(
-                    qr_id
-                )
-            )
-
-            # 未扫描的二维码默认隐藏
-            if (
-                not scanned
-                and not self.show_full_map
-            ):
-
-                continue
-
-            center = self.cell_center(
-                position
-            )
-
-            color = (
-                YELLOW if scanned
-                else GRAY
-            )
-
-            pygame.draw.circle(
-                self.screen,
-                color,
-                center,
-                9
-            )
-
-            label = qr_id.replace(
-                "QR", ""
-            )
-
-            text = self.font_small.render(
-                label,
-                True,
-                WALL_COLOR
-            )
-
-            self.screen.blit(
-                text,
-                text.get_rect(center=center)
-            )
-
-
-    # ==========================
-    # 绘制当前探索目标
-    # ==========================
-
-    def draw_targets(self):
-
-        for target in (
-            self.fog_map.pending_targets
-        ):
-
-            center = self.cell_center(
-                target
-            )
-
-            pygame.draw.circle(
-                self.screen,
-                PURPLE,
-                center,
-                6,
-                2
-            )
-
-        target = self.fog_map.current_target
-
-        if target is None:
-            return
-
-        center = self.cell_center(target)
-
-        pygame.draw.circle(
-            self.screen,
-            PURPLE,
-            center,
-            10
-        )
-
-        pygame.draw.circle(
-            self.screen,
-            WHITE,
-            center,
-            10,
-            2
-        )
-
-
-    # ==========================
-    # 绘制机器人
-    # ==========================
-
-    def draw_robot(self):
-
-        center = self.cell_center(
-            self.fog_map.robot_position
-        )
-
-        pygame.draw.circle(
-            self.screen,
-            BLUE,
-            center,
-            9
-        )
-
-        pygame.draw.circle(
-            self.screen,
-            WHITE,
-            center,
-            9,
-            2
-        )
-
-
-    # ==========================
-    # 绘制右侧信息面板
-    # ==========================
-
-    def draw_panel(self):
-
-        x = OFFSET_X + MAP_WIDTH + 25
-
-        pygame.draw.rect(
-            self.screen,
-            PANEL,
-            (
-                x - 10,
-                OFFSET_Y,
-                315,
-                MAP_HEIGHT
-            ),
-            border_radius=10
-        )
-
-        y = OFFSET_Y + 15
-
-        self.draw_text(
-            "Exploração Autónoma",
-            x,
-            y,
-            WHITE,
-            self.font_title
-        )
-
-        y += 45
-
-        information = [
-            (
-                "Estado",
-                self.status
-            ),
-            (
-                "Modo",
-                self.exploration.get_mode()
-            ),
-            (
-                "Posição",
-                self.fog_map.robot_position
-            ),
-            (
-                "Objetivo",
-                self.fog_map.current_target
-            ),
-            (
-                "Último QR",
-                self.fog_map.last_qr
-            ),
-            (
-                "Última região",
-                self.last_unlocked_region
-            ),
-            (
-                "Regiões desbloqueadas",
-                len(self.fog_map.unlocked_regions)
-            ),
-            (
-                "Objetivos pendentes",
-                len(self.fog_map.pending_targets)
-            ),
-            (
-                "Objetivos concluídos",
-                len(self.fog_map.completed_targets)
-            ),
-            (
-                "Movimentos",
-                self.total_steps
-            ),
-            (
-                "Replaneamentos",
-                self.total_replans
-            ),
-            (
-                "Mapa conhecido",
-                f"{self.fog_map.get_known_progress():.1f}%"
-            ),
-            (
-                "Mapa explorado",
-                f"{self.fog_map.get_progress():.1f}%"
-            )
-        ]
-
-        for label, value in information:
-
-            self.draw_text(
-                label,
-                x,
-                y,
-                GRAY,
-                self.font_small
-            )
-
-            self.draw_text(
-                value,
-                x,
-                y + 15,
-                WHITE
-            )
-
-            y += 40
-
-        y += 10
-
-        self.draw_text(
-            "Legenda",
-            x,
-            y,
-            WHITE,
-            self.font_title
-        )
-
-        y += 32
-
-        legend = [
-            (UNKNOWN_COLOR, "Desconhecido"),
-            (WALL_COLOR, "Parede"),
-            (REVEALED_COLOR, "Caminho conhecido"),
-            (EXPLORED_COLOR, "Caminho explorado"),
-            (BLUE, "Robô / Caminho planeado"),
-            (PURPLE, "Objetivo"),
-            (ORANGE, "Fronteira"),
-            (YELLOW, "Código QR")
-        ]
-
-        for color, label in legend:
-
-            pygame.draw.rect(
-                self.screen,
-                color,
-                (x, y + 3, 13, 13)
-            )
-
-            self.draw_text(
-                label,
-                x + 23,
-                y,
-                WHITE,
-                self.font_small
-            )
-
-            y += 19
-
-
-    # ==========================
-    # 绘制操作提示
-    # ==========================
-
-    def draw_controls(self):
-
-        self.draw_text(
-            "SPACE: Iniciar/Pausa   "
-            "N: Passo   "
-            "M: Mapa completo   "
-            "R: Reiniciar   "
-            "+/-: Velocidade   "
-            "ESC: Sair",
-            20,
-            HEIGHT - 30,
-            GRAY,
-            self.font_small
-        )
-
-
-    # ==========================
-    # 绘制完整界面
-    # ==========================
-
-    def render(self):
-
-        self.screen.fill(BACKGROUND)
-
-        self.draw_coordinates()
-
-        self.draw_map()
-
-        self.draw_visited_path()
-
-        self.draw_planned_path()
-
-        self.draw_frontiers()
-
-        self.draw_qrs()
-
-        self.draw_targets()
-
-        self.draw_robot()
-
-        self.draw_panel()
-
-        self.draw_controls()
-
-        pygame.display.flip()
-
-
-    # ==========================
-    # 处理键盘事件
+    # 键盘操作
     # ==========================
 
     def handle_events(self):
@@ -968,27 +515,27 @@ class Simulation:
 
                 elif event.key == pygame.K_SPACE:
 
-                    if not self.finished:
+                    self.paused = not self.paused
 
-                        self.paused = (
-                            not self.paused
-                        )
+                    self.ui.paused = self.paused
 
                 elif event.key == pygame.K_n:
 
-                    if self.paused:
+                    self.paused = True
 
-                        self.step()
+                    self.ui.paused = True
+
+                    self.single_step = True
+
+                elif event.key == pygame.K_r:
+
+                    self.reset()
 
                 elif event.key == pygame.K_m:
 
                     self.show_full_map = (
                         not self.show_full_map
                     )
-
-                elif event.key == pygame.K_r:
-
-                    self.reset()
 
                 elif event.key in (
                     pygame.K_PLUS,
@@ -1007,39 +554,150 @@ class Simulation:
                 ):
 
                     self.move_interval = min(
-                        1000,
+                        2000,
                         self.move_interval + 30
                     )
 
+    # ==========================
+    # 渲染完整地图调试视图
+    # 不修改机器人掌握的部分地图
+    # ==========================
+
+    def render(self):
+
+        original_map = self.fog_map.known_map
+
+        try:
+
+            if self.show_full_map:
+
+                self.fog_map.known_map = [
+
+                    [
+                        2 if (x, y)
+                        in self.fog_map.explored
+
+                        else int(value)
+
+                        for x, value in enumerate(row)
+                    ]
+
+                    for y, row in enumerate(MAZE)
+                ]
+
+            self.ui.render(
+                frame=None,
+                fog_map=self.fog_map,
+                state=self.state,
+                has_key=self.fog_map.has_key,
+                exploration=self.exploration,
+                puzzle=self.puzzle,
+                heading=(
+                    self.navigation.get_heading()
+                )
+            )
+
+        finally:
+
+            # 恢复部分地图
+            # 完整地图只用于调试显示
+            self.fog_map.known_map = original_map
 
     # ==========================
-    # 主循环
+    # 输出模拟结果
+    # ==========================
+
+    def print_results(self):
+
+        print("\n===== RESULTADOS =====")
+
+        print(
+            f"Estado final: {self.state}"
+        )
+
+        print(
+            f"Passos: {self.step_count}"
+        )
+
+        print(
+            f"Posição final: "
+            f"{self.fog_map.robot_position}"
+        )
+
+        print(
+            f"Exploração: "
+            f"{self.fog_map.get_progress():.1f}%"
+        )
+
+        print(
+            f"Mapa conhecido: "
+            f"{self.fog_map.get_known_progress():.1f}%"
+        )
+
+        print(
+            f"Códigos QR: "
+            f"{len(self.fog_map.scanned_qrs)}"
+        )
+
+        print(
+            f"Regiões desbloqueadas: "
+            f"{len(self.fog_map.unlocked_regions)}"
+        )
+
+        print(
+            f"Caixa deslocada: "
+            f"{self.fog_map.box_moved}"
+        )
+
+        print(
+            f"Chave obtida: "
+            f"{self.fog_map.has_key}"
+        )
+
+        print(
+            f"Puzzle: {self.puzzle.get_state()}"
+        )
+
+        print("======================")
+
+    # ==========================
+    # 模拟主循环
     # ==========================
 
     def run(self):
 
-        while self.running:
+        try:
 
-            self.handle_events()
+            while self.running:
 
-            now = pygame.time.get_ticks()
+                self.handle_events()
 
-            if not self.paused:
+                now = pygame.time.get_ticks()
 
-                if (
-                    now - self.last_move_time
+                if self.single_step:
+
+                    self.step()
+
+                    self.single_step = False
+
+                elif (
+                    not self.paused
+                    and not self.finished
+                    and now - self.last_move
                     >= self.move_interval
                 ):
 
                     self.step()
 
-                    self.last_move_time = now
+                    self.last_move = now
 
-            self.render()
+                self.render()
 
-            self.clock.tick(30)
+        finally:
 
-        pygame.quit()
+            self.print_results()
+
+            self.ui.close()
 
 
 # ==========================
@@ -1048,6 +706,14 @@ class Simulation:
 
 if __name__ == "__main__":
 
+    import sys
+    if "--headless" in sys.argv:
+        simulation = Simulation(headless=True)
+        for _ in range(MAX_STEPS + 100):
+            simulation.step()
+            if simulation.finished:
+                break
+        simulation.print_results()
+        sys.exit(0 if simulation.state == "FINISHED" else 1)
     simulation = Simulation()
-
     simulation.run()

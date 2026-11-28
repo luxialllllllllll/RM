@@ -1,131 +1,214 @@
 import cv2
+import json
+import numpy as np
 
 from maze import QR_POSITIONS
 
-# 手机摄像头编号
 CAMERA_ID = 0
+
+BOX_CODES = {
+    "BOX_left",
+    "BOX_right"
+}
 
 
 class Camera:
 
     def __init__(self, camera_id=CAMERA_ID):
 
-        # 连接手机摄像头
         self.cap = cv2.VideoCapture(
             camera_id,
             cv2.CAP_DSHOW
         )
 
         if not self.cap.isOpened():
+
             self.cap.release()
+
             raise RuntimeError(
-                "Não foi possível abrir a câmera."
+                "Não foi possível abrir a câmara."
             )
 
-        # 初始化二维码识别器
         self.detector = cv2.QRCodeDetector()
 
-        print("Câmara conectada com sucesso.")
+        print("Câmara inicializada.")
 
-    # 获取实时画面
+    # 获取摄像头画面
     def read(self):
 
-        ret, frame = self.cap.read()
+        success, frame = self.cap.read()
 
-        if ret:
-            return frame
+        if not success:
 
-        return None
-
-    # 扫描二维码
-    def scan_qr(self, frame):
-
-        if frame is None:
             return None
 
-        data, points, _ = self.detector.detectAndDecode(frame)
+        return frame
 
-        data = data.strip()
+    # ==========================
+    # 解析二维码内容
+    # ==========================
 
-        # 判断是否为地图中的二维码
-        from clues import decode
-        data = decode(data)
-        if data in QR_POSITIONS or data in ("BOX_left", "BOX_right"):
+    def parse_qr(self, raw):
 
-            print(f"Código QR detetado: {data}")
-            print(f"Posição: {QR_POSITIONS.get(data, 'Caixa móvel')}")
+        raw = raw.strip()
 
-            return data
+        if not raw:
 
-        return None
+            return None
 
-    # 关闭摄像头
+        try:
+
+            payload = json.loads(raw)
+
+            if not isinstance(payload, dict):
+
+                return None
+
+        except json.JSONDecodeError:
+
+            payload = {"id": raw}
+
+        qr_id = payload.get("id")
+
+        if not isinstance(qr_id, str):
+
+            return None
+
+        if qr_id not in QR_POSITIONS:
+
+            if qr_id not in BOX_CODES:
+
+                return None
+
+        return payload
+
+    # ==========================
+    # 获取二维码详细信息
+    # ==========================
+
+    def detect_qr(self, frame):
+
+        if frame is None:
+
+            return None
+
+        raw, points, _ = (
+            self.detector.detectAndDecode(frame)
+        )
+
+        if not raw or points is None:
+
+            return None
+
+        payload = self.parse_qr(raw)
+
+        if payload is None:
+
+            return None
+
+        corners = np.asarray(
+            points,
+            dtype=float
+        ).reshape(-1, 2)
+
+        center_x = float(
+            corners[:, 0].mean()
+        )
+
+        center_y = float(
+            corners[:, 1].mean()
+        )
+
+        height, width = frame.shape[:2]
+
+        area = abs(
+            cv2.contourArea(
+                corners.astype(np.float32)
+            )
+        )
+
+        return {
+            "id": payload["id"],
+            "payload": payload,
+            "center_x": center_x,
+            "center_y": center_y,
+            "frame_width": width,
+            "frame_height": height,
+            "error_x": (
+                center_x - width / 2
+            ) / (width / 2),
+            "area_ratio": area / (width * height),
+            "corners": corners
+        }
+
+    # 保留旧接口兼容性
+    def scan_qr(self, frame):
+
+        result = self.detect_qr(frame)
+
+        if result is None:
+
+            return None
+
+        print(f"Código QR: {result['id']}")
+
+        return result["id"]
+
+    # 判断二维码是否位于画面中心
+    def is_centered(self, detection, tolerance=0.08):
+
+        if detection is None:
+
+            return False
+
+        return abs(
+            detection["error_x"]
+        ) <= tolerance
+
+    # 绘制二维码识别框
+    def draw_detection(self, frame, detection):
+
+        if detection is None:
+
+            return frame
+
+        corners = detection["corners"].astype(
+            np.int32
+        )
+
+        cv2.polylines(
+            frame,
+            [corners],
+            True,
+            (0, 255, 0),
+            2
+        )
+
+        center = (
+            int(detection["center_x"]),
+            int(detection["center_y"])
+        )
+
+        cv2.circle(
+            frame,
+            center,
+            5,
+            (0, 255, 255),
+            -1
+        )
+
+        cv2.putText(
+            frame,
+            detection["id"],
+            center,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 255, 0),
+            2
+        )
+
+        return frame
+
     def close(self):
 
         self.cap.release()
-
-        print("Câmara desligada.")
-
-
-# ==========================
-# 独立测试摄像头和二维码
-# ==========================
-
-if __name__ == "__main__":
-
-    camera = Camera()
-
-    last_qr = None
-
-    print("Pressione ESPAÇO para ler o código QR.")
-    print("Pressione Q ou ESC para sair.")
-
-    try:
-
-        while True:
-
-            frame = camera.read()
-
-            if frame is None:
-                print("Não foi possível obter a imagem.")
-                break
-
-            # 显示最近识别的二维码
-            if last_qr is not None:
-
-                cv2.putText(
-                    frame,
-                    f"QR: {last_qr}",
-                    (20, 40),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    1,
-                    (0, 255, 0),
-                    2
-                )
-
-            # 显示实时摄像头画面
-            cv2.imshow("Thymio Camera", frame)
-
-            key = cv2.waitKey(1) & 0xFF
-
-            # 按 Q 或 ESC 退出
-            if key == ord("q") or key == 27:
-                break
-
-            # 按空格测试二维码识别
-            elif key == 32:
-
-                qr_data = camera.scan_qr(frame)
-
-                if qr_data is not None:
-
-                    last_qr = qr_data
-
-                else:
-
-                    print("Nenhum código QR encontrado.")
-
-    finally:
-
-        camera.close()
-        cv2.destroyAllWindows()

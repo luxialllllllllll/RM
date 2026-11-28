@@ -2,8 +2,15 @@ import pygame
 import cv2
 import numpy as np
 
-from maze import MAZE, START, EXIT, QR_POSITIONS
+from maze import START, EXIT, QR_POSITIONS
 from maze import ROWS, COLS
+
+from fog_map import (
+    UNKNOWN,
+    WALL,
+    REVEALED,
+    EXPLORED
+)
 
 
 # ==========================
@@ -35,21 +42,30 @@ PANEL = (30, 41, 59)
 WHITE = (248, 250, 252)
 GRAY = (148, 163, 184)
 
-FOG = (8, 12, 20)
-WALL = (20, 28, 40)
-PATH = (100, 116, 139)
+FOG_COLOR = (48, 57, 70)
+WALL_COLOR = (8, 12, 20)
 
-GREEN = (74, 222, 128)
-BLUE = (56, 189, 248)
+REVEALED_COLOR = (147, 197, 253)
+EXPLORED_COLOR = (134, 239, 172)
+
+GRID_COLOR = (65, 75, 90)
+
+GREEN = (34, 197, 94)
+BLUE = (37, 99, 235)
 YELLOW = (250, 204, 21)
 RED = (248, 113, 113)
+PURPLE = (192, 132, 252)
+ORANGE = (251, 146, 60)
 
+
+# ==========================
+# 游戏界面
+# ==========================
 
 class GameUI:
 
     def __init__(self):
 
-        # 初始化 Pygame
         pygame.init()
 
         self.screen = pygame.display.set_mode(
@@ -73,7 +89,7 @@ class GameUI:
         )
 
         self.font_value = pygame.font.SysFont(
-            "Arial", 22, bold=True
+            "Arial", 20, bold=True
         )
 
     # ==========================
@@ -96,6 +112,7 @@ class GameUI:
 
     # ==========================
     # 绘制摄像头画面
+    # 保留原来的显示方式
     # ==========================
 
     def draw_camera(self, frame):
@@ -108,7 +125,7 @@ class GameUI:
 
         pygame.draw.rect(
             self.screen,
-            FOG,
+            WALL_COLOR,
             (
                 CAMERA_X,
                 CAMERA_Y,
@@ -131,7 +148,7 @@ class GameUI:
         # 获取原始画面尺寸
         height, width = frame.shape[:2]
 
-        # 保持画面比例，避免变形
+        # 保持画面比例
         scale = min(
             CAMERA_WIDTH / width,
             CAMERA_HEIGHT / height
@@ -145,7 +162,7 @@ class GameUI:
             (new_width, new_height)
         )
 
-        # OpenCV 使用 BGR，Pygame 使用 RGB
+        # 转换颜色格式
         frame = cv2.cvtColor(
             frame,
             cv2.COLOR_BGR2RGB
@@ -168,10 +185,27 @@ class GameUI:
         self.screen.blit(surface, (x, y))
 
     # ==========================
-    # 绘制迷雾地图
+    # 获取格子中心坐标
     # ==========================
 
-    def draw_map(self, fog_map):
+    def cell_center(self, position):
+
+        x, y = position
+
+        return (
+            MAP_X + x * CELL_SIZE
+            + CELL_SIZE // 2,
+
+            MAP_Y + y * CELL_SIZE
+            + CELL_SIZE // 2
+        )
+
+    # ==========================
+    # 绘制地图
+    # 只读取机器人掌握的部分地图
+    # ==========================
+
+    def draw_map(self, fog_map, exploration=None):
 
         self.draw_text(
             "Mapa de exploração",
@@ -179,9 +213,23 @@ class GameUI:
             MAP_Y - 30
         )
 
+        colors = {
+            UNKNOWN: FOG_COLOR,
+            WALL: WALL_COLOR,
+            REVEALED: REVEALED_COLOR,
+            EXPLORED: EXPLORED_COLOR
+        }
+
         for y in range(ROWS):
 
             for x in range(COLS):
+
+                state = fog_map.get_cell(x, y)
+
+                color = colors.get(
+                    state,
+                    FOG_COLOR
+                )
 
                 rect = pygame.Rect(
                     MAP_X + x * CELL_SIZE,
@@ -190,30 +238,37 @@ class GameUI:
                     CELL_SIZE
                 )
 
-                # 默认全部被迷雾覆盖
-                color = FOG
-
-                # 只显示已经探索的通道
-                if fog_map.is_explored(x, y):
-
-                    if MAZE[y][x] == "1":
-                        color = PATH
-                    else:
-                        color = WALL
-
                 pygame.draw.rect(
                     self.screen,
                     color,
                     rect
                 )
 
-        # 绘制起点
-        self.draw_marker(START, GREEN)
+                pygame.draw.rect(
+                    self.screen,
+                    GRID_COLOR,
+                    rect,
+                    1
+                )
 
-        # 只有探索到出口才显示
+        # 绘制实际移动轨迹
+        self.draw_visited_path(fog_map)
+
+        # 绘制规划路线
+        self.draw_planned_path(fog_map)
+
+        # 绘制探索边界
+        if exploration is not None:
+
+            self.draw_frontiers(exploration)
+
+        # 绘制入口
+        self.draw_marker(START, GREEN, "S")
+
+        # 只有实际探索到出口才显示
         if fog_map.is_explored(*EXIT):
 
-            self.draw_marker(EXIT, RED)
+            self.draw_marker(EXIT, RED, "E")
 
         # 只显示已经扫描的二维码
         for qr_id, position in QR_POSITIONS.items():
@@ -226,11 +281,11 @@ class GameUI:
                     qr_id
                 )
 
-        # 绘制机器人当前位置
-        self.draw_marker(
-            fog_map.robot_position,
-            BLUE
-        )
+        # 绘制探索目标
+        self.draw_targets(fog_map)
+
+        # 最后绘制机器人
+        self.draw_robot(fog_map)
 
     # ==========================
     # 绘制地图标记
@@ -240,34 +295,201 @@ class GameUI:
         self, position, color, label=None
     ):
 
-        x, y = position
-
-        center_x = (
-            MAP_X + x * CELL_SIZE
-            + CELL_SIZE // 2
-        )
-
-        center_y = (
-            MAP_Y + y * CELL_SIZE
-            + CELL_SIZE // 2
-        )
+        center = self.cell_center(position)
 
         pygame.draw.circle(
             self.screen,
             color,
-            (center_x, center_y),
+            center,
             5
         )
 
         if label is not None:
 
-            self.draw_text(
-                label,
-                center_x + 6,
-                center_y - 8,
-                color,
-                self.font_small
+            text = self.font_small.render(
+                str(label),
+                True,
+                color
             )
+
+            label_rect = text.get_rect(
+                topleft=(
+                    center[0] + 6,
+                    center[1] - 8
+                )
+            )
+
+            # 防止地图标签超出窗口
+            label_rect.clamp_ip(
+                self.screen.get_rect()
+            )
+
+            self.screen.blit(
+                text,
+                label_rect
+            )
+
+    # ==========================
+    # 绘制实际移动轨迹
+    # ==========================
+
+    def draw_visited_path(self, fog_map):
+
+        path = fog_map.visited_path
+
+        if len(path) < 2:
+            return
+
+        # 只连接相邻格子
+        # 避免二维码定位校正产生虚假路线
+        for start, end in zip(path, path[1:]):
+
+            distance = (
+                abs(start[0] - end[0])
+                + abs(start[1] - end[1])
+            )
+
+            if distance != 1:
+                continue
+
+            pygame.draw.line(
+                self.screen,
+                GREEN,
+                self.cell_center(start),
+                self.cell_center(end),
+                2
+            )
+
+    # ==========================
+    # 绘制算法规划路线
+    # ==========================
+
+    def draw_planned_path(self, fog_map):
+
+        path = fog_map.planned_path
+
+        if len(path) < 2:
+            return
+
+        current = fog_map.robot_position
+
+        # 只显示尚未执行的路线
+        if current not in path:
+            return
+
+        index = path.index(current)
+
+        path = path[index:]
+
+        if len(path) < 2:
+            return
+
+        points = [
+            self.cell_center(position)
+            for position in path
+        ]
+
+        pygame.draw.lines(
+            self.screen,
+            BLUE,
+            False,
+            points,
+            3
+        )
+
+    # ==========================
+    # 绘制 Frontier 探索边界
+    # ==========================
+
+    def draw_frontiers(self, exploration):
+
+        frontiers = exploration.find_frontiers()
+
+        for position in frontiers:
+
+            pygame.draw.circle(
+                self.screen,
+                ORANGE,
+                self.cell_center(position),
+                3
+            )
+
+        # 高亮当前选择的探索边界
+        frontier = exploration.current_frontier
+
+        if frontier is not None:
+
+            pygame.draw.circle(
+                self.screen,
+                ORANGE,
+                self.cell_center(frontier),
+                6,
+                2
+            )
+
+    # ==========================
+    # 绘制等待探索的目标
+    # ==========================
+
+    def draw_targets(self, fog_map):
+
+        # 等待探索的目标使用空心圆
+        for target in fog_map.pending_targets:
+
+            pygame.draw.circle(
+                self.screen,
+                PURPLE,
+                self.cell_center(target),
+                5,
+                2
+            )
+
+        # 当前探索目标使用实心圆
+        target = fog_map.current_target
+
+        if target is not None:
+
+            center = self.cell_center(target)
+
+            pygame.draw.circle(
+                self.screen,
+                PURPLE,
+                center,
+                6
+            )
+
+            pygame.draw.circle(
+                self.screen,
+                WHITE,
+                center,
+                6,
+                1
+            )
+
+    # ==========================
+    # 绘制机器人
+    # ==========================
+
+    def draw_robot(self, fog_map):
+
+        center = self.cell_center(
+            fog_map.robot_position
+        )
+
+        pygame.draw.circle(
+            self.screen,
+            BLUE,
+            center,
+            6
+        )
+
+        pygame.draw.circle(
+            self.screen,
+            WHITE,
+            center,
+            6,
+            2
+        )
 
     # ==========================
     # 绘制地图图例
@@ -276,31 +498,101 @@ class GameUI:
     def draw_legend(self):
 
         legend = [
-            (GREEN, "Entrada"),
-            (BLUE, "Robô"),
-            (YELLOW, "Código QR"),
-            (RED, "Saída"),
-            (PATH, "Zona explorada"),
-            (FOG, "Zona desconhecida")
+            (FOG_COLOR, "Desconhecido"),
+            (WALL_COLOR, "Parede"),
+            (REVEALED_COLOR, "Caminho conhecido"),
+            (EXPLORED_COLOR, "Caminho explorado"),
+            (BLUE, "Robô / Caminho planeado"),
+            (PURPLE, "Objetivo"),
+            (ORANGE, "Fronteira"),
+            (YELLOW, "Código QR")
         ]
+
+        start_y = MAP_Y + ROWS * CELL_SIZE + 12
 
         for i, (color, label) in enumerate(legend):
 
-            x = MAP_X + (i % 2) * 210
-            y = 570 + (i // 2) * 28
+            x = MAP_X + (i % 2) * 220
+
+            y = start_y + (i // 2) * 22
 
             pygame.draw.rect(
                 self.screen,
                 color,
-                (x, y, 14, 14)
+                (x, y, 12, 12)
             )
 
             self.draw_text(
                 label,
-                x + 22,
-                y - 3,
-                GRAY
+                x + 19,
+                y - 1,
+                GRAY,
+                self.font_small
             )
+
+    # ==========================
+    # 绘制路径规划信息
+    # ==========================
+
+    def draw_navigation_info(
+        self,
+        fog_map,
+        exploration=None
+    ):
+
+        mode = "IDLE"
+
+        if exploration is not None:
+
+            mode = exploration.get_mode()
+
+        target = fog_map.current_target
+
+        target_text = (
+            str(target)
+            if target is not None
+            else "Nenhum"
+        )
+
+        reward = (
+            fog_map.last_reward
+            if fog_map.last_reward is not None
+            else "---"
+        )
+
+        y = MAP_Y + ROWS * CELL_SIZE + 110
+
+        self.draw_text(
+            f"Modo: {mode}",
+            MAP_X,
+            y,
+            ORANGE,
+            self.font_small
+        )
+
+        self.draw_text(
+            f"Objetivo: {target_text}",
+            MAP_X + 220,
+            y,
+            PURPLE,
+            self.font_small
+        )
+
+        self.draw_text(
+            f"Região: {reward}",
+            MAP_X,
+            y + 20,
+            REVEALED_COLOR,
+            self.font_small
+        )
+
+        self.draw_text(
+            f"Posição: {fog_map.robot_position}",
+            MAP_X + 220,
+            y + 20,
+            WHITE,
+            self.font_small
+        )
 
     # ==========================
     # 绘制状态卡片
@@ -311,7 +603,7 @@ class GameUI:
     ):
 
         y = 700
-        width = 300
+        width = 240
         height = 65
 
         pygame.draw.rect(
@@ -325,7 +617,8 @@ class GameUI:
             title,
             x + 12,
             y + 8,
-            GRAY
+            GRAY,
+            self.font_small
         )
 
         self.draw_text(
@@ -352,10 +645,10 @@ class GameUI:
         )
 
         self.draw_card(
-            335,
+            270,
             "Último código QR",
             fog_map.last_qr,
-            BLUE
+            YELLOW
         )
 
         key_text = (
@@ -365,17 +658,24 @@ class GameUI:
         )
 
         self.draw_card(
-            650,
+            520,
             "Chave",
             key_text,
             GREEN if has_key else YELLOW
         )
 
         self.draw_card(
-            965,
-            "Exploração",
+            770,
+            "Mapa conhecido",
+            f"{fog_map.get_known_progress():.1f}%",
+            REVEALED_COLOR
+        )
+
+        self.draw_card(
+            1020,
+            "Mapa explorado",
             f"{fog_map.get_progress():.1f}%",
-            BLUE
+            EXPLORED_COLOR
         )
 
     # ==========================
@@ -387,7 +687,8 @@ class GameUI:
         frame,
         fog_map,
         state="A explorar",
-        has_key=False
+        has_key=False,
+        exploration=None
     ):
 
         self.screen.fill(BACKGROUND)
@@ -400,12 +701,25 @@ class GameUI:
             self.font_title
         )
 
+        # 显示实时摄像头
         self.draw_camera(frame)
 
-        self.draw_map(fog_map)
+        # 显示部分地图
+        self.draw_map(
+            fog_map,
+            exploration
+        )
 
+        # 显示地图图例
         self.draw_legend()
 
+        # 显示导航信息
+        self.draw_navigation_info(
+            fog_map,
+            exploration
+        )
+
+        # 显示游戏状态
         self.draw_status(
             fog_map,
             state,
@@ -420,6 +734,9 @@ class GameUI:
             self.font_small
         )
 
+        if fog_map.clues:
+            qr, (_, message) = list(fog_map.clues.items())[-1]
+            self.draw_text(f"{qr}: {message}", 20, 75, YELLOW, self.font_small)
         pygame.display.flip()
 
     # ==========================
@@ -453,41 +770,3 @@ class GameUI:
 # 独立测试游戏界面
 # ==========================
 
-if __name__ == "__main__":
-
-    from camara import Camera
-    from fog_map import FogMap
-
-    ui = GameUI()
-    fog_map = FogMap()
-    camera = None
-
-    clock = pygame.time.Clock()
-
-    try:
-
-        camera = Camera()
-
-        running = True
-
-        while running:
-
-            running = ui.handle_events()
-
-            frame = camera.read()
-
-            ui.render(
-                frame,
-                fog_map,
-                state="Em espera",
-                has_key=False
-            )
-
-            clock.tick(30)
-
-    finally:
-
-        if camera is not None:
-            camera.close()
-
-        ui.close()

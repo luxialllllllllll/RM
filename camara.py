@@ -48,10 +48,12 @@ class Camera:
         data = data.strip()
 
         # 判断是否为地图中的二维码
-        if data in QR_POSITIONS:
+        from clues import decode
+        data = decode(data)
+        if data in QR_POSITIONS or data in ("BOX_left", "BOX_right"):
 
             print(f"Código QR detetado: {data}")
-            print(f"Posição: {QR_POSITIONS[data]}")
+            print(f"Posição: {QR_POSITIONS.get(data, 'Caixa móvel')}")
 
             return data
 

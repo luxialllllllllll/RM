@@ -1,3 +1,10 @@
+
+from regions import (
+    get_nearby_regions,
+    get_reachable_cells,
+    get_region_connection_score
+)
+
 import random
 
 from maze import (
@@ -399,20 +406,93 @@ class FogMap:
         return True
 
 
-    # ==========================
+        # ==========================
     # 记录已经经过的路径
     # ==========================
 
     def reveal_path(self, path):
 
         if path is None:
-
             return
 
         for x, y in path:
 
-            self.mark_explored(x, y)
+            if not self.in_bounds(x, y):
+                continue
 
+            if not is_walkable(x, y):
+                continue
+
+            if self.is_exit_locked(x, y):
+                continue
+
+            if self.is_dynamic_obstacle(x, y):
+                continue
+
+            if self.mark_explored(x, y):
+
+                self.navigation_positions.add((x, y))
+
+                if (
+                    not self.visited_path
+                    or self.visited_path[-1] != (x, y)
+                ):
+                    self.visited_path.append((x, y))
+
+
+    # ==========================
+    # 补全入口到第一个二维码的通道
+    # ==========================
+
+    def reveal_start_corridor(self):
+
+        start_x, start_y = START
+
+        end_x, end_y = QR_STOP_POSITIONS["QR4"]
+
+        if start_x != end_x:
+            return False
+
+        step = 1 if end_y > start_y else -1
+
+        path = [
+            (start_x, y)
+            for y in range(
+                start_y,
+                end_y + step,
+                step
+            )
+        ]
+
+        # 检查整条直线路径是否有效
+
+        for x, y in path:
+
+            if not is_walkable(x, y):
+                return False
+
+            if self.is_dynamic_obstacle(x, y):
+                return False
+
+            if self.is_exit_locked(x, y):
+                return False
+
+        # 显示入口通道两侧的地图
+
+        self.reveal_area(
+            start_x - 1,
+            min(start_y, end_y),
+            start_x + 1,
+            max(start_y, end_y)
+        )
+
+        # 记录机器人经过的中心路线
+
+        self.reveal_path(path)
+
+        print("Corredor inicial revelado.")
+
+        return True
 
     # ==========================
     # 解锁指定区域
@@ -426,47 +506,51 @@ class FogMap:
     ):
 
         if region_id in self.unlocked_regions:
-
             return None
 
         cells = get_region_cells(region_id)
 
         if not cells:
-
             return None
 
-        # 区域解锁属于游戏奖励
-        # 允许读取该区域的预设地图
-
+        # ???????????????
         for (x, y), value in cells.items():
 
-            self.observe_cell(
-                x,
-                y,
-                value
-            )
+            if self.known_map[y][x] == UNKNOWN:
+
+                self.observe_cell(x, y, value)
 
         self.unlocked_regions.add(region_id)
 
         if reward:
-
             self.last_reward = region_id
 
-        # 排除动态障碍物和锁定出口
-
-        blocked = self.get_dynamic_obstacles()
+        blocked = set(
+            self.get_dynamic_obstacles()
+        )
 
         if not self.exit_authorized:
-
             blocked.update(EXIT_GATE)
 
+        # ???????????
         target = get_region_target(
             region_id,
             known_map=self.known_map,
-            blocked_positions=blocked
+            blocked_positions=blocked,
+            current_position=self.robot_position,
+            reachable_only=True
         )
 
-        # 只有普通探索阶段才自动添加普通目标
+        # ??????????
+        # ???? Frontier ??????
+        if target is None:
+
+            target = get_region_target(
+                region_id,
+                known_map=self.known_map,
+                blocked_positions=blocked,
+                current_position=self.robot_position
+            )
 
         if (
             add_target
@@ -477,14 +561,14 @@ class FogMap:
             self.add_target(target)
 
         print(
-            f"Região desbloqueada: "
-            f"{region_id} - "
-            f"{REGION_NAMES.get(region_id, region_id)}"
+            f"Regiao desbloqueada: {region_id}"
         )
 
         if target is not None and add_target:
 
-            print(f"Novo objetivo: {target}")
+            print(
+                f"Novo objetivo: {target}"
+            )
 
         return target
 
@@ -495,25 +579,114 @@ class FogMap:
 
     def unlock_random_region(self):
 
-        region_id = choose_random_region(
-            self.known_map,
-            self.rng
+        if self.mission_phase != EXPLORATION:
+            return None
+
+        blocked = set(
+            self.get_dynamic_obstacles()
         )
 
-        if region_id is None:
+        if not self.exit_authorized:
+            blocked.update(EXIT_GATE)
+
+        # ??????????????
+        nearby = get_nearby_regions(
+            self.robot_position,
+            radius=2,
+            include_special=False
+        )
+
+        for region_id in nearby:
+
+            self.unlock_region(
+                region_id,
+                add_target=False,
+                reward=False
+            )
+
+        # ??????????
+        region_id = choose_random_region(
+            self.known_map,
+            rng=self.rng,
+            current_position=self.robot_position,
+            blocked_positions=blocked,
+            excluded_regions=self.unlocked_regions
+        )
+
+        target = None
+
+        if region_id is not None:
+
+            target = self.unlock_region(
+                region_id,
+                add_target=True,
+                reward=True
+            )
 
             print(
-                "Não existem mais regiões "
+                f"Recompensa do QR: {region_id}"
+            )
+
+        else:
+
+            print(
+                "Nao existem mais regioes "
                 "para desbloquear."
             )
 
-            return None
-
-        return self.unlock_region(
-            region_id,
-            add_target=True,
-            reward=True
+        # ????????????
+        reachable = get_reachable_cells(
+            self.known_map,
+            self.robot_position,
+            blocked
         )
+
+        # ???????????????
+        if (
+            target is not None
+            and target in reachable
+            and target not in self.explored
+            and target not in self.completed_targets
+        ):
+
+            previous = self.current_target
+
+            if (
+                previous is not None
+                and previous != target
+                and previous not in self.explored
+                and previous not in self.pending_targets
+            ):
+
+                self.pending_targets.append(previous)
+
+            if target in self.pending_targets:
+
+                self.pending_targets.remove(target)
+
+            self.current_target = target
+
+        else:
+
+            self.select_next_target()
+
+        # ????????????
+        self.clear_planned_path()
+
+        print(
+            f"Posicao atual: {self.robot_position}"
+        )
+
+        print(
+            f"Objetivo atual: {self.current_target}"
+        )
+
+        print(
+            f"Regioes desbloqueadas: "
+            f"{sorted(self.unlocked_regions)}"
+        )
+
+        return target
 
 
     # ==========================
@@ -568,13 +741,10 @@ class FogMap:
 
     def select_next_target(self):
 
-        # 优先任务始终优先
-
+        # ??????????????
         if self.priority_target is not None:
 
-            self.current_target = (
-                self.priority_target
-            )
+            self.current_target = self.priority_target
 
             return self.current_target
 
@@ -582,48 +752,110 @@ class FogMap:
 
             return self.current_target
 
-        if self.current_target is not None:
+        # ???????????????
+        if not self.is_position_valid():
 
             return self.current_target
 
-        # 移除已经完成的普通目标
+        blocked = set(
+            self.get_dynamic_obstacles()
+        )
 
-        for target in self.pending_targets.copy():
+        if not self.exit_authorized:
 
-            if target in self.explored:
+            blocked.update(EXIT_GATE)
 
-                self.pending_targets.remove(target)
+        reachable = get_reachable_cells(
+            self.known_map,
+            self.robot_position,
+            blocked
+        )
 
-                self.completed_targets.add(target)
+        previous = self.current_target
 
-        candidates = [
+        if previous is not None:
+
+            if previous in self.explored:
+
+                self.completed_targets.add(previous)
+
+            elif (
+                previous not in self.completed_targets
+                and previous not in self.pending_targets
+            ):
+
+                self.pending_targets.append(previous)
+
+        self.current_target = None
+
+        # ?????????
+        self.pending_targets = [
+
             target
+
             for target in self.pending_targets
-            if self.is_known_walkable(*target)
+
+            if target not in self.explored
+            and target not in self.completed_targets
+
         ]
 
+        # ???????????
+        candidates = [
+
+            target
+
+            for target in self.pending_targets
+
+            if target in reachable
+            and target != self.robot_position
+            and self.is_navigation_walkable(*target)
+
+        ]
+
+        # ????????????????????
         if not candidates:
+
+            candidates = [
+
+                position
+
+                for position in reachable
+
+                if position != self.robot_position
+                and position not in self.explored
+                and position not in self.completed_targets
+                and self.is_navigation_walkable(*position)
+
+            ]
+
+        # ????????? Frontier
+        if not candidates:
+
+            print(
+                "Sem objetivos acessiveis. "
+                "Exploracao Frontier necessaria."
+            )
 
             return None
 
-        x, y = self.robot_position
-
-        # 使用曼哈顿距离选择最近目标
-        # 实际路径由 A* 计算
-
         target = min(
             candidates,
-            key=lambda p: (
-                abs(p[0] - x)
-                + abs(p[1] - y)
+            key=lambda position: (
+                reachable[position],
+                position
             )
         )
 
-        self.pending_targets.remove(target)
+        if target in self.pending_targets:
+
+            self.pending_targets.remove(target)
 
         self.current_target = target
 
-        print(f"Objetivo atual: {target}")
+        print(
+            f"Objetivo acessivel: {target}"
+        )
 
         return target
 
@@ -982,6 +1214,19 @@ class FogMap:
 
         # 记录已经确认经过的路径
         # 不自动补全两个二维码之间的未知路线
+
+                # 首次到达 QR4 时补全入口直线通道
+
+        if (
+            qr_id == "QR4"
+            and self.last_qr == "START"
+            and self.last_confirmed_position == START
+            and robot_position == QR_STOP_POSITIONS["QR4"]
+        ):
+
+            self.reveal_start_corridor()
+
+        # 记录其他已经确认的移动路径
 
         if path is not None:
 
@@ -1540,7 +1785,10 @@ class FogMap:
     # 判断动态障碍物
     # ==========================
 
-    def is_dynamic_obstacle(self, x, y):
+    def is_dynamic_obstacle(self, x, y=None):
+
+        if y is None:
+            x, y = x
 
         return (
             (x, y) in self.dynamic_obstacles

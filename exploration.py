@@ -789,141 +789,120 @@ class Exploration:
 
     def plan_frontier(self, goal=None):
 
+        self.update_clues()
+
+        # ?????????????????
         if not self.fog_map.is_position_valid():
 
             self.mode = "RELOCALIZING"
 
-            self.fog_map.set_planned_path([])
-
             return None
 
-        self.update_clues()
-
-        start = self.fog_map.robot_position
-
-        # 获取所有可到达的探索边界
-
-        candidates = [
-            (position, distance)
-
-            for position, distance
-            in self.find_frontiers()
-
-            if position != start
-
-            and self.is_frontier_available(
-                position
-            )
-        ]
-
-        # 按探索评分排序
-
-        candidates.sort(
-            key=lambda item: (
-                self.calculate_score(
-                    item[0],
-                    item[1],
-                    goal
-                ),
-                item[1],
-                item[0]
-            )
+        start = tuple(
+            self.fog_map.robot_position
         )
 
-        # 依次尝试候选边界
-        # 避免一个失败目标阻塞整个探索
+        # ????????
+        frontier = self.choose_best_frontier(goal)
 
-        for frontier, _ in candidates:
+        # ????????????????
+        if frontier is None or frontier == start:
+
+            frontier = self.choose_unexplored_position(
+                goal
+            )
+
+        # ????????????
+        if frontier is not None and frontier != start:
 
             path = self.planner.find_path(
                 start,
                 frontier,
+                heading=self.fog_map.heading,
                 exploration=True
             )
 
-            if path is None:
+            if path is not None and len(path) > 1:
 
-                self.register_target_failure(
-                    frontier,
-                    frontier=True
-                )
+                self.current_frontier = frontier
 
-                continue
-
-            self.current_frontier = frontier
-
-            self.mode = "FRONTIER"
-
-            self.frontier_count += 1
-
-            self.fog_map.set_planned_path(path)
-
-            print(
-                f"Fronteira: {frontier}"
-            )
-
-            print(
-                f"Caminho de exploração: {path}"
-            )
-
-            return path
-
-        # 没有可用边界时
-        # 寻找尚未访问的已知道路
-
-        target = self.choose_unexplored_position(
-            goal
-        )
-
-        if target is not None:
-
-            path = self.planner.find_path(
-                start,
-                target,
-                exploration=True
-            )
-
-            if path is not None:
-
-                self.current_frontier = target
-
-                self.mode = "UNEXPLORED"
+                self.mode = "FRONTIER"
 
                 self.fog_map.set_planned_path(path)
 
+                print(f"Fronteira: {frontier}")
+                print(f"Caminho Frontier: {path}")
+
                 return path
 
-            self.register_target_failure(target)
+        # ???????????????
+        candidates = []
 
-        # 当前格子可能就是探索边界
+        for y, row in enumerate(
+            self.fog_map.known_map
+        ):
 
+            for x, value in enumerate(row):
+
+                position = (x, y)
+
+                if value != 1:
+                    continue
+
+                if position == start:
+                    continue
+
+                if position in self.fog_map.explored:
+                    continue
+
+                if not self.planner.is_walkable(position):
+                    continue
+
+                candidates.append(position)
+
+        target, path, cost = (
+            self.planner.find_best_target(
+                start,
+                candidates,
+                heading=self.fog_map.heading,
+                exploration=True
+            )
+        )
+
+        if path is not None and len(path) > 1:
+
+            self.current_frontier = target
+
+            self.mode = "FRONTIER"
+
+            self.fog_map.set_planned_path(path)
+
+            print(f"Novo alvo: {target}")
+            print(f"Caminho Frontier: {path}")
+
+            return path
+
+        # ??????????
         self.current_frontier = None
 
         self.fog_map.set_planned_path([])
 
-        if (
-            self.is_frontier(start)
-
-            and start not in self.observed_frontiers
-        ):
+        # ?????????????
+        if self.is_frontier(start):
 
             self.mode = "OBSERVE"
 
             print(
-                "É necessário observar "
-                "o ambiente."
+                "Observacao do ambiente necessaria."
             )
 
-            return None
+        else:
 
-        # 无法继续探索
+            self.mode = "BLOCKED"
 
-        self.mode = "BLOCKED"
-
-        print(
-            "Não existem caminhos "
-            "conhecidos disponíveis."
-        )
+            print(
+                "Sem caminhos conhecidos disponiveis."
+            )
 
         return None
 
@@ -981,22 +960,22 @@ class Exploration:
 
     def check_frontier_reached(self):
 
-        if self.current_frontier is None:
-
-            return False
-
+        # ??????????????
         if not self.fog_map.is_position_valid():
 
             return False
 
-        if (
-            self.fog_map.robot_position
-            != self.current_frontier
-        ):
+        if self.current_frontier is None:
 
             return False
 
-        position = self.current_frontier
+        position = tuple(
+            self.fog_map.robot_position
+        )
+
+        if position != self.current_frontier:
+
+            return False
 
         self.frontier_visits[position] = (
             self.frontier_visits.get(
@@ -1005,23 +984,15 @@ class Exploration:
             ) + 1
         )
 
-        self.register_target_success(position)
+        print(
+            f"Fronteira alcancada: {position}"
+        )
 
         self.current_frontier = None
 
         self.fog_map.set_planned_path([])
 
-        if self.is_frontier(position):
-
-            self.mode = "OBSERVE"
-
-        else:
-
-            self.mode = "REPLANNING"
-
-        print(
-            f"Fronteira alcançada: {position}"
-        )
+        self.mode = "OBSERVE"
 
         return True
 
@@ -1305,13 +1276,10 @@ class Exploration:
 
     def plan_next_action(self):
 
-        self.planning_count += 1
+        self.update_clues()
 
-        self.refresh_map_state()
-
-        # 游戏结束后不再规划
-
-        if self.phase == FINISHED:
+        # ?????????
+        if self.fog_map.finished:
 
             self.mode = "FINISHED"
 
@@ -1319,17 +1287,25 @@ class Exploration:
 
             return None
 
-        # 机关阶段不执行普通探索
-
-        if self.phase == PUZZLE:
-
-            self.mode = "PUZZLE"
-
-            return None
-
-        # 位置不确定时等待重新定位
-
+        # ?????????????
+        # ???????????????
         if not self.fog_map.is_position_valid():
+
+            remaining = self.planner.get_remaining_path()
+
+            if (
+                remaining
+                and len(remaining) > 1
+                and self.planner.validate_path(remaining)
+            ):
+
+                self.mode = "ESTIMATED"
+
+                self.fog_map.set_planned_path(
+                    remaining
+                )
+
+                return remaining
 
             self.mode = "RELOCALIZING"
 
@@ -1337,98 +1313,116 @@ class Exploration:
 
             return None
 
-        self.register_position()
-
-        # 防止连续无进展
-
-        if self.no_progress_count >= MAX_NO_PROGRESS:
-
-            self.mode = "RECOVERY_REQUIRED"
-
-            self.fog_map.set_planned_path([])
-
-            print(
-                "Exploração sem progresso. "
-                "É necessário recuperar a navegação."
-            )
-
-            return None
-
-        # 到达探索边界后先观测
+        # ????????????????
+        self.fog_map.check_target_reached()
 
         self.check_frontier_reached()
 
-        if self.mode == "OBSERVE":
+        start = tuple(
+            self.fog_map.robot_position
+        )
 
-            position = self.fog_map.robot_position
-
-            if (
-                self.is_frontier(position)
-
-                and position
-                not in self.observed_frontiers
-            ):
-
-                return None
+        phase = self.fog_map.mission_phase
 
         # ==========================
-        # 出口探索阶段
+        # ??????
         # ==========================
 
-        if self.phase == FIND_EXIT:
+        if self.fog_map.exit_authorized:
 
-            return self.plan_exit_search()
+            path = self.planner.plan_final_exit()
+
+            if path is not None and len(path) > 1:
+
+                self.mode = "EXITING"
+
+                return path
+
+            return self.plan_frontier(
+                self.fog_map.current_target
+            )
 
         # ==========================
-        # 最终离开阶段
+        # ????????????
         # ==========================
 
-        if self.phase == EXITING:
+        if self.fog_map.has_key:
 
-            return self.plan_final_exit()
+            path = self.planner.plan_exit_path()
+
+            if path is not None and len(path) > 1:
+
+                self.mode = "EXIT_SEARCH"
+
+                return path
+
+            from maze import EXIT_TARGET
+
+            return self.plan_frontier(
+                EXIT_TARGET
+            )
 
         # ==========================
-        # 普通自主探索
+        # ??????
         # ==========================
 
-        self.update_clues()
+        if phase == "MECHANISM":
 
-        goal = self.select_exploration_target()
+            self.mode = "PUZZLE"
 
-        start = self.fog_map.robot_position
+            self.fog_map.set_planned_path([])
 
-        self.last_goal = goal
+            # ????? puzzle ??????
+            return None
 
-        # 优先使用 A* 规划
+        # ==========================
+        # ????????
+        # ==========================
 
+        if self.fog_map.current_target is None:
+
+            self.fog_map.select_next_target()
+
+        goal = self.fog_map.current_target
+
+        # ???????????????
         if goal is not None:
 
             path = self.planner.find_path(
                 start,
-                goal
+                goal,
+                heading=self.fog_map.heading,
+                exploration=False
             )
 
-            if path is not None:
+            if path is not None and len(path) > 1:
 
-                if len(path) > 1:
+                self.current_frontier = None
 
-                    self.current_frontier = None
+                self.mode = "ASTAR"
 
-                    self.mode = "ASTAR"
+                self.fog_map.set_planned_path(path)
 
-                    self.fog_map.set_planned_path(
-                        path
-                    )
+                print(f"Objetivo A*: {goal}")
+                print(f"Caminho A*: {path}")
+                print(f"Passos: {len(path) - 1}")
 
-                    print(
-                        f"Modo A*: {goal}"
-                    )
+                return path
 
-                    return path
+        # ???????????
+        # ??????????
+        path = self.planner.plan_current_target()
 
-        # 无法直接到达目标
-        # 使用 Frontier Exploration
+        if path is not None and len(path) > 1:
 
+            self.current_frontier = None
+
+            self.mode = "ASTAR"
+
+            return path
+
+        # ???????????
+        # ?? Frontier ????
         return self.plan_frontier(goal)
 
 
@@ -1438,18 +1432,48 @@ class Exploration:
 
     def get_next_step(self):
 
-        if self.phase in (
-            PUZZLE,
-            FINISHED
+        path = self.fog_map.planned_path
+
+        if not path:
+
+            return None
+
+        current = tuple(
+            self.fog_map.robot_position
+        )
+
+        remaining = self.planner.get_remaining_path(
+            path=path,
+            current=current
+        )
+
+        if not remaining or len(remaining) <= 1:
+
+            return None
+
+        if not self.planner.validate_path(remaining):
+
+            self.fog_map.set_planned_path([])
+
+            return None
+
+        next_position = tuple(
+            remaining[1]
+        )
+
+        if not self.planner.is_walkable(
+            next_position
         ):
 
-            return None
-
-        if not self.fog_map.is_position_valid():
+            self.fog_map.set_planned_path([])
 
             return None
 
-        return self.planner.get_next_step()
+        self.fog_map.set_planned_path(
+            remaining
+        )
+
+        return next_position
 
 
     # ==========================

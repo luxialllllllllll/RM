@@ -256,6 +256,10 @@ class Navigation:
     # 执行90度旋转
     # ==========================
 
+        # ==========================
+    # 执行90度旋转并同步定位状态
+    # ==========================
+
     async def execute_turn(
         self,
         client,
@@ -268,16 +272,15 @@ class Navigation:
 
         direction = direction.upper()
 
-        if direction not in (
-            "LEFT",
-            "RIGHT"
-        ):
+        if direction not in ("LEFT", "RIGHT"):
 
             raise ValueError("Rotação inválida.")
 
         if self.is_cancelled(cancelled):
 
             await robot.stop()
+
+            self.last_result = CANCELLED
 
             return False
 
@@ -295,6 +298,45 @@ class Navigation:
 
         try:
 
+            # 确保机器人已经完全停止
+
+            await robot.stop_and_wait(client)
+
+            # 检查传感器
+
+            if not robot.sensors_available():
+
+                await robot.stop()
+
+                self.last_result = "SENSOR_ERROR"
+
+                self.state = ERROR
+
+                return False
+
+            # 判断旋转时是否可能触发保护性后退
+
+            retreat_required = robot.should_slow_down()
+
+            if retreat_required:
+
+                print(
+                    "A rotação pode alterar "
+                    "a posição do robô."
+                )
+
+                # 保留最后确认坐标
+                # 但不再认为当前位置准确
+
+                self.invalidate_position(
+                    fog_map,
+                    source="TURN_CLEARANCE"
+                )
+
+                fog_map.clear_planned_path()
+
+            # 执行安全旋转
+
             success = await robot.rotate(
                 client,
                 direction,
@@ -309,8 +351,7 @@ class Navigation:
 
             if not success:
 
-                # 旋转可能已经执行了一部分
-                # 此时不能继续假设朝向准确
+                # 旋转失败后不能假设方向准确
 
                 self.heading_valid = False
 
@@ -319,18 +360,33 @@ class Navigation:
                     source="TURN_FAILED"
                 )
 
+                fog_map.clear_planned_path()
+
                 print("Rotação interrompida.")
 
                 return False
 
-            # 更新逻辑方向
-            # 实际角度仍然属于定时运动估计
+            # 更新机器人逻辑方向
 
             self.confirm_turn(direction)
 
             self.sync_heading(fog_map)
 
-            self.state = IDLE
+            # 根据定位状态决定下一步
+
+            if not self.position_valid:
+
+                self.state = RELOCALIZING
+
+                fog_map.clear_planned_path()
+
+                print(
+                    "A aguardar nova localização."
+                )
+
+            else:
+
+                self.state = IDLE
 
             print(
                 f"Orientação estimada: "
@@ -348,6 +404,8 @@ class Navigation:
                 source="TURN_ERROR"
             )
 
+            fog_map.clear_planned_path()
+
             self.state = ERROR
 
             raise
@@ -355,8 +413,6 @@ class Navigation:
         finally:
 
             await robot.stop()
-
-
     # ==========================
     # 执行180度旋转
     # ==========================
@@ -597,6 +653,23 @@ class Navigation:
 
                         self.failed_steps += 1
 
+                        fog_map.clear_planned_path()
+
+                        return False
+
+                    # 保护性后退后停止执行旧路径
+
+                    if not self.position_valid:
+
+                        self.state = RELOCALIZING
+
+                        fog_map.clear_planned_path()
+
+                        print(
+                            "Caminho interrompido "
+                            "para nova localização."
+                        )
+
                         return False
 
                 # ==========================
@@ -789,7 +862,7 @@ class Navigation:
 
         try:
 
-            for target in steps:
+            for index, target in enumerate(steps, start=1):
 
                 if self.is_cancelled(cancelled):
 
@@ -822,7 +895,6 @@ class Navigation:
 
                 # 更新剩余路径
 
-                index = path.index(target)
 
                 fog_map.set_planned_path(
                     path[index:]

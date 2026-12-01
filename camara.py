@@ -32,14 +32,14 @@ MAX_READ_FAILURES = 30
 
 QR_CONFIRMATIONS = 2
 
-QR_SCAN_TIMEOUT = 3.0
+QR_SCAN_TIMEOUT = 5.0
 QR_SCAN_INTERVAL = 0.2
 
 # 最小二维码面积比例
 # 只用于过滤过小或不稳定的识别结果
 # 不作为机器人停车距离的判断条件
 
-QR_MIN_AREA_RATIO = 0.01
+QR_MIN_AREA_RATIO = 0.0
 
 ALIGN_TOLERANCE = 0.08
 
@@ -922,7 +922,7 @@ class Camera:
 
         # 只有接近障碍物才允许识别
 
-        if not robot.has_obstacle():
+        if not robot.is_close_to_wall():
 
             print(
                 "Código QR fora da zona "
@@ -979,7 +979,7 @@ class Camera:
                 # 扫描过程中保持停车
                 # 并继续检查近距离条件
 
-                if not robot.has_obstacle():
+                if not robot.is_close_to_wall():
 
                     print(
                         "Condição de proximidade perdida."

@@ -493,77 +493,24 @@ class Puzzle:
     # 执行机关转向
     # ==========================
 
-    async def execute_pending_turn(
-        self,
-        client,
-        robot,
-        navigation=None,
-        fog_map=None,
-        cancelled=None,
-        clearance_confirmed=False
-    ):
-
+    async def execute_pending_turn(self, client, robot, navigation=None,
+                                   fog_map=None, cancelled=None,
+                                   clearance_confirmed=False, on_update=None):
         if self.pending_turn is None:
-
             return True
-
-        if cancelled and cancelled():
-
-            await robot.stop()
-
-            return False
-
-        instruction = self.pending_turn
-
-        direction = instruction["direction"]
-
-        angle = instruction["angle"]
-
-        print(
-            f"Rotação: {direction}, "
-            f"{angle} graus."
-        )
-
+        direction = self.pending_turn["direction"]
         try:
-
-            success = await robot.rotate(
-                client,
-                direction,
-                angle=angle,
-                cancelled=cancelled,
-                clearance_confirmed=clearance_confirmed
-            )
-
+            if navigation is not None and fog_map is not None:
+                success = await navigation.execute_turn(client, robot, fog_map,
+                    direction, cancelled=cancelled, on_update=on_update)
+            else:
+                success = await robot.rotate(client, direction, angle=90,
+                    cancelled=cancelled, on_update=on_update)
             if not success:
-
-                if navigation is not None:
-
-                    navigation.invalidate_position()
-
-                return self.fail(
-                    "Não foi possível executar "
-                    "a rotação do mecanismo."
-                )
-
-            # 更新机器人逻辑朝向
-
-            if navigation is not None:
-
-                navigation.confirm_turn(direction)
-
-                if fog_map is not None:
-
-                    fog_map.heading = navigation.heading
-
-            # 转向成功后清除任务
-            # 防止重复执行
-
+                return self.fail("Rotação do mecanismo interrompida.")
             self.pending_turn = None
-
             return True
-
         finally:
-
             await robot.stop()
 
 
@@ -639,7 +586,7 @@ class Puzzle:
         # 必须靠近障碍物后才能识别
         # 避免远距离提前读取二维码
 
-        if not robot.has_obstacle():
+        if not robot.sensors_available() or not robot.is_close_to_wall():
 
             return None
 
@@ -721,7 +668,7 @@ class Puzzle:
         # 如果箱子还没有到达近距离
         # 交给主程序继续前进
 
-        if not robot.has_obstacle():
+        if not robot.sensors_available() or not robot.is_close_to_wall():
 
             return False
 
@@ -790,7 +737,7 @@ class Puzzle:
 
             # 旋转后仍需要确认近距离
 
-            if not robot.has_obstacle():
+            if not robot.sensors_available() or not robot.is_close_to_wall():
 
                 continue
 
@@ -1053,7 +1000,8 @@ class Puzzle:
         client,
         robot,
         cancelled=None,
-        clearance_confirmed=False
+        clearance_confirmed=False,
+        on_update=None
     ):
 
         if self.state != PUSH:
@@ -1096,7 +1044,8 @@ class Puzzle:
                 client,
                 aligned=True,
                 clearance_confirmed=clearance_confirmed,
-                cancelled=cancelled
+                cancelled=cancelled,
+                on_update=on_update
             )
 
             self.push_elapsed = (
@@ -1227,83 +1176,17 @@ class Puzzle:
     # 同步箱子与钥匙状态到地图
     # ==========================
 
-    def sync_map(
-        self,
-        fog_map,
-        navigation=None
-    ):
-
-        if not self.box_moved:
-
+    def sync_map(self, fog_map, navigation=None):
+        # 统一通过地图接口完成机关和钥匙状态更新
+        if not self.box_moved or not self.has_key:
             return False
-
-        if not self.has_key:
-
-            return False
-
-        # 先清除旧规划路径
-
-        fog_map.set_planned_path([])
-
-        # 更新箱子的逻辑位置
-
-        if fog_map.get_box_position() != BOX_FINAL:
-
-            success = fog_map.update_box_position(
-                BOX_FINAL
-            )
-
-            if not success:
-
-                return self.fail(
-                    "Não foi possível atualizar "
-                    "a posição da caixa."
-                )
-
-        # 将钥匙同步到地图系统
-
         if not fog_map.has_key:
-
-            fog_map.obtain_key()
-
-        if not fog_map.has_key:
-
-            return self.fail(
-                "Não foi possível registar "
-                "a chave no mapa."
-            )
-
-        # 推箱子后不能直接认为机器人
-        # 已经准确到达指定坐标
-
+            if not fog_map.complete_push(success=True, box_position=BOX_FINAL,
+                    robot_position=ROBOT_AFTER_PUSH, simulated=self.simulated_key):
+                return self.fail("Falha na atualização do mapa.")
         if navigation is not None:
-
-            navigation.invalidate_position()
-
-        # 如果地图模块提供定位失效接口
-        # 同步地图中的定位状态
-
-        invalidate = getattr(
-            fog_map,
-            "invalidate_position",
-            None
-        )
-
-        if callable(invalidate):
-
-            invalidate()
-
+            navigation.sync_after_push(fog_map)
         self.relocalization_required = True
-
-        print(
-            "Posição estimada da caixa: "
-            f"{BOX_FINAL}."
-        )
-
-        print(
-            "Mapa e chave atualizados."
-        )
-
         return True
 
 

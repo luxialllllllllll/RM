@@ -3,32 +3,43 @@ from math import isfinite
 
 
 # ==========================
-# 默认运动参数
+# 运动参数
 # ==========================
 
-SPEED = 100
+SPEED = 200
 TURN_SPEED = 70
 SLOW_SPEED = 50
 PUSH_SPEED = 60
+
+# 转向保护专用后退速度
+TURN_RETREAT_SPEED = 100
+
+# 转向保护专用后退时间
+TURN_RETREAT_TIME = 0.9
+
+# 最大保护后退次数
+MAX_TURN_RETREATS = 3
+
+
+# ==========================
+# 传感器配置
+# ==========================
+
+FRONT_SENSOR_IDS = (1, 2, 3)
+REAR_SENSOR_IDS = (5, 6)
+
+SENSOR_COUNT = 7
 
 
 # ==========================
 # 红外传感器阈值
 # ==========================
 
-# 正前方停车阈值
 OBSTACLE_THRESHOLD = 4500
-
-# 接近障碍物时开始减速
 SLOW_THRESHOLD = 3500
-
-# 后方障碍物阈值
 REAR_THRESHOLD = 4500
 
-# 旋转时外围传感器阈值
 ROTATE_THRESHOLD = 4500
-
-# 推动箱子时外围传感器阈值
 PUSH_OBSTACLE_THRESHOLD = 4500
 
 
@@ -36,34 +47,16 @@ PUSH_OBSTACLE_THRESHOLD = 4500
 # 运动时间参数
 # ==========================
 
-# 前进一个逻辑地图单位的估计时间
 CELL_MOVE_TIME = 0.5
-
-# 旋转90度的估计时间
-TURN_90_TIME = 1.5
-
-# 推动箱子的最大持续时间
+TURN_90_TIME = 3.1
 PUSH_TIME = 40.0
-
-# 推完箱子后后退的初始时间
 RETREAT_TIME = 0.5
 
-# 单次寻找墙壁的最长时间
 MAX_FORWARD_TIME = 15.0
+MAX_MOVE_TIME = 3.5
 
-# 普通定时运动的最大时间
-MAX_MOVE_TIME = 3.0
-
-# 停车后的等待时间
 STOP_TIME = 0.3
-
-# 传感器检测间隔
 CONTROL_INTERVAL = 0.05
-
-
-# ==========================
-# 自主运动开关
-# ==========================
 
 AUTO_MOVEMENT = True
 
@@ -94,28 +87,15 @@ class Robot:
         self.node = node
 
         self.last_command = None
-
-        # 最近一次运动结果
-
         self.last_motion_result = None
-
         self.last_motion_duration = 0.0
-
         self.last_stop_reason = None
-
-        # 传感器状态
 
         self.sensors_ready = False
 
-        # 推箱子状态
-
         self.is_pushing = False
-
         self.push_completed = False
-
         self.push_elapsed = 0.0
-
-        # 紧急停止状态
 
         self.emergency_stopped = False
 
@@ -134,7 +114,7 @@ class Robot:
 
         prox = self.get_proximity()
 
-        if len(prox) != 7:
+        if len(prox) != SENSOR_COUNT:
 
             raise RuntimeError(
                 "Sensores de proximidade indisponíveis."
@@ -143,8 +123,17 @@ class Robot:
         self.sensors_ready = True
 
         print("Sensores inicializados.")
-
         print(f"Valores dos sensores: {prox}")
+
+        print(
+            f"Sensores frontais: "
+            f"{self.get_front_proximity()}"
+        )
+
+        print(
+            f"Sensores traseiros: "
+            f"{self.get_rear_proximity()}"
+        )
 
 
     # ==========================
@@ -153,29 +142,16 @@ class Robot:
 
     async def move(self, left, right):
 
-        left = int(left)
-        right = int(right)
+        left = max(-500, min(500, int(left)))
+        right = max(-500, min(500, int(right)))
 
-        # 限制电机指令范围
-
-        left = max(-500, min(500, left))
-
-        right = max(-500, min(500, right))
-
-        # 禁止紧急停止状态下继续运动
-
-        if (
-            self.emergency_stopped
-            or not AUTO_MOVEMENT
-        ):
+        if self.emergency_stopped or not AUTO_MOVEMENT:
 
             await self.stop()
 
             return False
 
         command = (left, right)
-
-        # 避免重复发送相同电机指令
 
         if command != self.last_command:
 
@@ -190,7 +166,7 @@ class Robot:
 
 
     # ==========================
-    # 停止电机
+    # 停止机器人
     # ==========================
 
     async def stop(self):
@@ -203,10 +179,6 @@ class Robot:
         self.last_command = (0, 0)
 
 
-    # ==========================
-    # 停车并等待机器人稳定
-    # ==========================
-
     async def stop_and_wait(self, client):
 
         await self.stop()
@@ -215,7 +187,7 @@ class Robot:
 
 
     # ==========================
-    # 基础前进
+    # 基础运动
     # ==========================
 
     async def forward(self, speed=SPEED):
@@ -223,36 +195,20 @@ class Robot:
         return await self.move(speed, speed)
 
 
-    # ==========================
-    # 慢速前进
-    # ==========================
-
     async def slow_forward(self):
 
         return await self.forward(SLOW_SPEED)
 
-
-    # ==========================
-    # 基础后退
-    # ==========================
 
     async def backward(self, speed=SLOW_SPEED):
 
         return await self.move(-speed, -speed)
 
 
-    # ==========================
-    # 基础左转
-    # ==========================
-
     async def turn_left(self, speed=TURN_SPEED):
 
         return await self.move(-speed, speed)
 
-
-    # ==========================
-    # 基础右转
-    # ==========================
 
     async def turn_right(self, speed=TURN_SPEED):
 
@@ -260,7 +216,7 @@ class Robot:
 
 
     # ==========================
-    # 获取红外传感器数据
+    # 获取传感器原始数据
     # ==========================
 
     def get_proximity(self):
@@ -271,7 +227,7 @@ class Robot:
                 self.node.v.prox.horizontal
             )
 
-            if len(prox) != 7:
+            if len(prox) != SENSOR_COUNT:
 
                 return []
 
@@ -289,80 +245,77 @@ class Robot:
 
 
     # ==========================
-    # 判断传感器数据是否有效
+    # 判断传感器是否正常
     # ==========================
 
     def sensors_available(self):
 
-        return len(self.get_proximity()) == 7
+        return (
+            len(self.get_proximity())
+            == SENSOR_COUNT
+        )
 
 
     # ==========================
-    # 获取前方全部传感器
+    # 获取指定传感器
     # ==========================
 
-    def get_front_proximity(self):
+    def get_sensor_values(self, indices):
 
         prox = self.get_proximity()
 
-        if len(prox) != 7:
-
-            return []
-
-        return prox[:5]
-
-
-    # ==========================
-    # 获取正前方传感器
-    # ==========================
-
-    def get_center_proximity(self):
-
-        prox = self.get_proximity()
-
-        if len(prox) != 7:
-
-            return []
-
-        return prox[1:4]
-
-
-    # ==========================
-    # 获取前方外围传感器
-    # 注意：不是独立侧面传感器
-    # ==========================
-
-    def get_outer_proximity(self):
-
-        prox = self.get_proximity()
-
-        if len(prox) != 7:
+        if len(prox) != SENSOR_COUNT:
 
             return []
 
         return [
-            prox[0],
-            prox[4]
+            prox[index]
+            for index in indices
         ]
 
 
     # ==========================
-    # 获取后方传感器
+    # 获取前方三个传感器
+    # ==========================
+
+    def get_front_proximity(self):
+
+        return self.get_sensor_values(
+            FRONT_SENSOR_IDS
+        )
+
+
+    # ==========================
+    # 保留旧版中心传感器接口
+    # ==========================
+
+    def get_center_proximity(self):
+
+        return self.get_front_proximity()
+
+
+    # ==========================
+    # 保留旧版外围传感器接口
+    # ==========================
+
+    def get_outer_proximity(self):
+
+        return []
+
+
+    # ==========================
+    # 获取后方两个传感器
     # ==========================
 
     def get_rear_proximity(self):
 
-        prox = self.get_proximity()
-
-        if len(prox) != 7:
-
-            return []
-
-        return prox[5:7]
+        return self.get_sensor_values(
+            REAR_SENSOR_IDS
+        )
 
 
     # ==========================
-    # 判断前方是否存在障碍物
+    # 判断前方障碍物
     # ==========================
 
     def has_obstacle(self):
@@ -377,12 +330,12 @@ class Robot:
 
 
     # ==========================
-    # 判断是否已经接近正前方墙壁
+    # 判断是否到达扫码停车位置
     # ==========================
 
     def is_close_to_wall(self):
 
-        prox = self.get_center_proximity()
+        prox = self.get_front_proximity()
 
         if not prox:
 
@@ -407,7 +360,7 @@ class Robot:
 
 
     # ==========================
-    # 判断后方是否存在障碍物
+    # 判断后方障碍物
     # ==========================
 
     def has_rear_obstacle(self):
@@ -422,7 +375,8 @@ class Robot:
 
 
     # ==========================
-    # 判断旋转方向是否存在明显障碍物
+    # 判断旋转时的障碍物
+    # 没有侧面传感器
     # ==========================
 
     def has_rotation_obstacle(
@@ -430,56 +384,24 @@ class Robot:
         direction=None
     ):
 
-        prox = self.get_proximity()
-
-        if len(prox) != 7:
+        if not self.sensors_available():
 
             return True
 
-        # 后方障碍物始终需要检测
-
-        if max(prox[5:7]) >= REAR_THRESHOLD:
-
-            return True
-
-        # 正前方墙壁不直接禁止旋转
-        # 检查旋转方向对应的外围传感器
-
-        if direction == "LEFT":
-
-            return prox[0] >= ROTATE_THRESHOLD
-
-        if direction == "RIGHT":
-
-            return prox[4] >= ROTATE_THRESHOLD
-
-        return max(
-            prox[0],
-            prox[4]
-        ) >= ROTATE_THRESHOLD
+        return self.has_rear_obstacle()
 
 
     # ==========================
-    # 判断推箱子时是否存在额外障碍物
+    # 判断推箱子时的异常情况
     # ==========================
 
     def has_push_obstacle(self):
 
-        prox = self.get_proximity()
-
-        if len(prox) != 7:
+        if not self.sensors_available():
 
             return True
 
-        # 推箱子时允许正前方接触箱子
-        # 不使用中间三个传感器阻止推动
-
-        return max(
-            prox[0],
-            prox[4],
-            prox[5],
-            prox[6]
-        ) >= PUSH_OBSTACLE_THRESHOLD
+        return self.has_rear_obstacle()
 
 
     # ==========================
@@ -488,7 +410,7 @@ class Robot:
 
     def has_box_contact(self):
 
-        prox = self.get_center_proximity()
+        prox = self.get_front_proximity()
 
         if not prox:
 
@@ -505,41 +427,55 @@ class Robot:
 
         prox = self.get_proximity()
 
-        if len(prox) != 7:
+        if len(prox) != SENSOR_COUNT:
 
             return {
                 "available": False,
                 "values": []
             }
 
+        front = [
+            prox[i]
+            for i in FRONT_SENSOR_IDS
+        ]
+
+        rear = [
+            prox[i]
+            for i in REAR_SENSOR_IDS
+        ]
+
         return {
+
             "available": True,
 
             "values": prox,
 
-            "front": max(prox[:5]),
+            "front_values": front,
 
-            "center": max(prox[1:4]),
+            "rear_values": rear,
 
-            "outer_left": prox[0],
+            "front": max(front),
 
-            "outer_right": prox[4],
+            "center": max(front),
 
-            "rear": max(prox[5:7]),
+            "rear": max(rear),
+
+            "outer_left": 0,
+
+            "outer_right": 0,
+
+            "side_sensors_available": False,
 
             "front_obstacle": (
-                max(prox[:5])
-                >= OBSTACLE_THRESHOLD
+                max(front) >= OBSTACLE_THRESHOLD
             ),
 
             "rear_obstacle": (
-                max(prox[5:7])
-                >= REAR_THRESHOLD
+                max(rear) >= REAR_THRESHOLD
             ),
 
             "close_to_wall": (
-                max(prox[1:4])
-                >= OBSTACLE_THRESHOLD
+                max(front) >= OBSTACLE_THRESHOLD
             )
         }
 
@@ -555,7 +491,6 @@ class Robot:
     ):
 
         self.last_motion_result = result
-
         self.last_stop_reason = result
 
         if start is not None:
@@ -565,17 +500,13 @@ class Robot:
             )
 
 
-    # ==========================
-    # 获取最近一次运动结果
-    # ==========================
-
     def get_motion_result(self):
 
         return self.last_motion_result
 
 
     # ==========================
-    # 判断运动是否被取消
+    # 检查取消操作
     # ==========================
 
     def is_cancelled(self, cancelled=None):
@@ -606,19 +537,17 @@ class Robot:
         print("Paragem de emergência ativada.")
 
 
-    # ==========================
-    # 解除紧急停止状态
-    # ==========================
-
     def reset_emergency_stop(self):
 
         self.emergency_stopped = False
 
-        print("Paragem de emergência desativada.")
+        print(
+            "Paragem de emergência desativada."
+        )
 
 
     # ==========================
-    # 定时运动
+    # 定时运动控制
     # ==========================
 
     async def timed_move(
@@ -637,7 +566,6 @@ class Robot:
         start = monotonic()
 
         self.last_motion_result = None
-
         self.last_motion_duration = 0.0
 
         try:
@@ -647,10 +575,6 @@ class Robot:
                 self.set_motion_result(
                     DISABLED,
                     start
-                )
-
-                print(
-                    "Movimento autónomo desativado."
                 )
 
                 return False
@@ -663,9 +587,6 @@ class Robot:
             ):
 
                 raise ValueError("Modo inválido.")
-
-            # 推箱子允许持续40秒
-            # 其他运动保持原来的时间限制
 
             max_duration = (
                 PUSH_TIME
@@ -682,15 +603,6 @@ class Robot:
 
             while monotonic() - start < duration:
 
-                # 更新界面事件
-                # 此回调必须快速且不能阻塞
-
-                if on_update is not None:
-
-                    on_update()
-
-                # 检查取消和紧急停止
-
                 if self.is_cancelled(cancelled):
 
                     self.set_motion_result(
@@ -701,8 +613,6 @@ class Robot:
                     print("Movimento cancelado.")
 
                     return False
-
-                # 检查传感器状态
 
                 if not self.sensors_available():
 
@@ -726,12 +636,19 @@ class Robot:
 
                     if self.has_obstacle():
 
+                        await self.stop()
+
                         self.set_motion_result(
                             OBSTACLE,
                             start
                         )
 
                         print("Obstáculo frontal.")
+
+                        print(
+                            "Sensores frontais:",
+                            self.get_front_proximity()
+                        )
 
                         return False
 
@@ -742,6 +659,8 @@ class Robot:
                 elif mode == "REAR":
 
                     if self.has_rear_obstacle():
+
+                        await self.stop()
 
                         self.set_motion_result(
                             OBSTACLE,
@@ -762,12 +681,17 @@ class Robot:
                         direction
                     ):
 
+                        await self.stop()
+
                         self.set_motion_result(
                             BLOCKED,
                             start
                         )
 
-                        print("Rotação bloqueada.")
+                        print(
+                            "Rotação bloqueada "
+                            "por obstáculo traseiro."
+                        )
 
                         return False
 
@@ -781,27 +705,24 @@ class Robot:
                         monotonic() - start
                     )
 
-                    # 如果后续增加实体机关检测
-                    # 可以提前结束推动任务
-
                     if mechanism_check is not None:
 
                         if mechanism_check():
+
+                            await self.stop()
 
                             self.set_motion_result(
                                 MECHANISM_ACTIVATED,
                                 start
                             )
 
-                            print(
-                                "Mecanismo detetado."
-                            )
+                            print("Mecanismo detetado.")
 
                             return True
 
-                    # 检查外围障碍物
-
                     if self.has_push_obstacle():
+
+                        await self.stop()
 
                         self.set_motion_result(
                             BLOCKED,
@@ -809,16 +730,15 @@ class Robot:
                         )
 
                         print(
-                            "Obstáculo durante "
-                            "o movimento da caixa."
+                            "Movimento da caixa "
+                            "bloqueado."
                         )
 
                         return False
 
-                    # 如果失去箱子的接近信号
-                    # 停止继续盲目前进
-
                     if not self.has_box_contact():
+
+                        await self.stop()
 
                         self.set_motion_result(
                             BLOCKED,
@@ -833,7 +753,7 @@ class Robot:
                         return False
 
                 # ==========================
-                # 执行运动
+                # 执行电机指令
                 # ==========================
 
                 if not await self.move(left, right):
@@ -845,9 +765,15 @@ class Robot:
 
                     return False
 
+                if on_update is not None:
+
+                    on_update()
+
                 await client.sleep(
                     CONTROL_INTERVAL
                 )
+
+            await self.stop()
 
             self.set_motion_result(
                 COMPLETED,
@@ -871,7 +797,7 @@ class Robot:
 
 
     # ==========================
-    # 前进一个地图单位
+    # 前进一个逻辑地图单位
     # ==========================
 
     async def move_cell(
@@ -893,7 +819,7 @@ class Robot:
 
 
     # ==========================
-    # 后退一个地图单位
+    # 后退一个逻辑地图单位
     # ==========================
 
     async def move_cell_backward(
@@ -915,7 +841,7 @@ class Robot:
 
 
     # ==========================
-    # 持续前进直到接近墙壁
+    # 持续前进直到遇到墙壁
     # ==========================
 
     async def move_until_obstacle(
@@ -930,6 +856,7 @@ class Robot:
         start = monotonic()
 
         self.last_motion_result = None
+        self.last_motion_duration = 0.0
 
         try:
 
@@ -951,14 +878,10 @@ class Robot:
 
             print(
                 "A avançar até encontrar "
-                "um obstáculo."
+                "uma parede ou objeto."
             )
 
             while monotonic() - start < max_duration:
-
-                if on_update is not None:
-
-                    on_update()
 
                 if self.is_cancelled(cancelled):
 
@@ -978,9 +901,11 @@ class Robot:
 
                     return SENSOR_ERROR
 
-                # 接近正前方墙壁或箱子
+                # 达到停车阈值后立即停止
 
                 if self.is_close_to_wall():
+
+                    await self.stop()
 
                     self.set_motion_result(
                         OBSTACLE,
@@ -991,25 +916,19 @@ class Robot:
                         "Parede ou objeto próximo."
                     )
 
-                    return OBSTACLE
-
-                # 外围传感器检测到障碍物
-                # 不视为正前方二维码停车点
-
-                if self.has_obstacle():
-
-                    self.set_motion_result(
-                        BLOCKED,
-                        start
+                    print(
+                        "Sensores frontais:",
+                        self.get_front_proximity()
                     )
 
                     print(
-                        "Passagem bloqueada."
+                        "Robô parado. "
+                        "Pronto para procurar código QR."
                     )
 
-                    return BLOCKED
+                    return OBSTACLE
 
-                # 接近障碍物时降低速度
+                # 接近墙壁时减速
 
                 if (
                     adaptive_speed
@@ -1030,6 +949,10 @@ class Robot:
                     )
 
                     return CANCELLED
+
+                if on_update is not None:
+
+                    on_update()
 
                 await client.sleep(
                     CONTROL_INTERVAL
@@ -1057,13 +980,12 @@ class Robot:
 
         finally:
 
-            # 必须完全停车后才能开始二维码识别
-
             await self.stop_and_wait(client)
 
 
     # ==========================
-    # 后退脱离障碍物
+    # 普通后退
+    # 保留原来的速度和时间
     # ==========================
 
     async def retreat(
@@ -1088,7 +1010,196 @@ class Robot:
 
 
     # ==========================
-    # 原地旋转
+    # 转向专用保护后退
+    # 不影响普通后退和推箱子任务
+    # ==========================
+
+    async def retreat_for_turn(
+        self,
+        client,
+        cancelled=None,
+        on_update=None
+    ):
+
+        await self.stop()
+
+        try:
+
+            if self.is_cancelled(cancelled):
+
+                self.set_motion_result(CANCELLED)
+
+                return False
+
+            if not self.sensors_available():
+
+                self.set_motion_result(SENSOR_ERROR)
+
+                return False
+
+            print(
+                "Sensores frontais antes de recuar:",
+                self.get_front_proximity()
+            )
+
+            print(
+                "Sensores traseiros antes de recuar:",
+                self.get_rear_proximity()
+            )
+
+            # 已经有足够空间时不需要后退
+
+            if not self.should_slow_down():
+
+                return True
+
+            for attempt in range(MAX_TURN_RETREATS):
+
+                # 检查取消操作
+
+                if self.is_cancelled(cancelled):
+
+                    self.set_motion_result(CANCELLED)
+
+                    return False
+
+                # 检查传感器
+
+                if not self.sensors_available():
+
+                    self.set_motion_result(SENSOR_ERROR)
+
+                    return False
+
+                # 前方距离足够时结束后退
+
+                if not self.should_slow_down():
+
+                    print(
+                        "Distância frontal suficiente."
+                    )
+
+                    return True
+
+                # 后方有障碍物时禁止后退
+
+                if self.has_rear_obstacle():
+
+                    self.set_motion_result(BLOCKED)
+
+                    print(
+                        "Não existe espaço para recuar."
+                    )
+
+                    return False
+
+                print(
+                    f"A recuar para rodar: "
+                    f"{attempt + 1}/{MAX_TURN_RETREATS}"
+                )
+
+                print(
+                    f"Velocidade: "
+                    f"{TURN_RETREAT_SPEED}"
+                )
+
+                print(
+                    f"Duração máxima: "
+                    f"{TURN_RETREAT_TIME:.2f} segundos."
+                )
+
+                # 执行独立的保护后退
+                # 后退期间持续检测后方障碍物
+
+                success = await self.timed_move(
+                    client,
+                    -TURN_RETREAT_SPEED,
+                    -TURN_RETREAT_SPEED,
+                    TURN_RETREAT_TIME,
+                    mode="REAR",
+                    cancelled=cancelled,
+                    on_update=on_update
+                )
+
+                if not success:
+
+                    print(
+                        "Movimento de recuo interrompido."
+                    )
+
+                    return False
+
+                # 后退完成后等待传感器更新
+
+                await self.stop_and_wait(client)
+
+                if not self.sensors_available():
+
+                    self.set_motion_result(SENSOR_ERROR)
+
+                    return False
+
+                front = self.get_front_proximity()
+
+                rear = self.get_rear_proximity()
+
+                print(
+                    "Sensores frontais após recuar:",
+                    front
+                )
+
+                print(
+                    "Sensores traseiros após recuar:",
+                    rear
+                )
+
+                print(
+                    f"Valor frontal máximo: "
+                    f"{max(front)}"
+                )
+
+                # 达到安全距离后不再继续后退
+
+                if not self.should_slow_down():
+
+                    print(
+                        "Espaço suficiente para rodar."
+                    )
+
+                    return True
+
+            # 达到最大后退次数后再次检查
+
+            if not self.sensors_available():
+
+                self.set_motion_result(SENSOR_ERROR)
+
+                return False
+
+            if self.should_slow_down():
+
+                self.set_motion_result(BLOCKED)
+
+                print(
+                    "Espaço insuficiente para rodar."
+                )
+
+                print(
+                    "Sensores frontais:",
+                    self.get_front_proximity()
+                )
+
+                return False
+
+            return True
+
+        finally:
+
+            await self.stop()
+
+
+    # ==========================
+    # 原地旋转与安全保护
     # ==========================
 
     async def rotate(
@@ -1101,13 +1212,7 @@ class Robot:
         on_update=None
     ):
 
-        # 保留旧参数以兼容其他模块
-        # 不再要求预先登记旋转坐标
-
-        if direction not in (
-            "LEFT",
-            "RIGHT"
-        ):
+        if direction not in ("LEFT", "RIGHT"):
 
             raise ValueError("Direção inválida.")
 
@@ -1118,42 +1223,146 @@ class Robot:
 
             raise ValueError("Ângulo inválido.")
 
-        duration = (
-            TURN_90_TIME * angle / 90
-        )
+        try:
 
-        if direction == "LEFT":
+            # 旋转前完全停止
 
-            left = -TURN_SPEED
+            await self.stop_and_wait(client)
 
-            right = TURN_SPEED
+            if self.is_cancelled(cancelled):
+
+                self.set_motion_result(CANCELLED)
+
+                return False
+
+            if not self.sensors_available():
+
+                self.set_motion_result(SENSOR_ERROR)
+
+                print("Sensores indisponíveis.")
+
+                return False
+
+            # ==========================
+            # 大角度旋转前进行保护后退
+            # 小角度箱子对准不执行后退
+            # ==========================
+
+            if angle >= 45:
+
+                if self.should_slow_down():
+
+                    print(
+                        "Obstáculo próximo. "
+                        "A preparar a rotação."
+                    )
+
+                    success = await self.retreat_for_turn(
+                        client,
+                        cancelled=cancelled,
+                        on_update=on_update
+                    )
+
+                    if not success:
+
+                        return False
+
+            # ==========================
+            # 转向前最终安全检查
+            # ==========================
+
+            if self.is_cancelled(cancelled):
+
+                self.set_motion_result(CANCELLED)
+
+                return False
+
+            if not self.sensors_available():
+
+                self.set_motion_result(SENSOR_ERROR)
+
+                return False
+
+            if self.has_rotation_obstacle(direction):
+
+                self.set_motion_result(BLOCKED)
+
+                print("Rotação bloqueada.")
+
+                return False
+
+            if angle >= 45 and self.should_slow_down():
+
+                self.set_motion_result(BLOCKED)
+
+                print(
+                    "Distância frontal insuficiente."
+                )
+
+                return False
+
+            # 使用原来的转向时间
+
+            duration = TURN_90_TIME * angle / 90
+
+            if direction == "LEFT":
+
+                left = -TURN_SPEED
+                right = TURN_SPEED
+
+                print(
+                    f"A rodar {angle} graus "
+                    "à esquerda."
+                )
+
+            else:
+
+                left = TURN_SPEED
+                right = -TURN_SPEED
+
+                print(
+                    f"A rodar {angle} graus "
+                    "à direita."
+                )
 
             print(
-                f"A rodar {angle} graus "
-                "à esquerda."
+                f"Tempo de rotação: "
+                f"{duration:.2f} segundos."
             )
 
-        else:
+            # ==========================
+            # 执行旋转
+            # ==========================
 
-            left = TURN_SPEED
+            success = await self.timed_move(
+                client,
+                left,
+                right,
+                duration,
+                mode="ROTATE",
+                direction=direction,
+                cancelled=cancelled,
+                on_update=on_update
+            )
 
-            right = -TURN_SPEED
+            if not success:
+
+                print("Rotação interrompida.")
+
+                return False
+
+            print("Rotação concluída.")
 
             print(
-                f"A rodar {angle} graus "
-                "à direita."
+                "Sensores frontais após rotação:",
+                self.get_front_proximity()
             )
 
-        return await self.timed_move(
-            client,
-            left,
-            right,
-            duration,
-            mode="ROTATE",
-            direction=direction,
-            cancelled=cancelled,
-            on_update=on_update
-        )
+            return True
+
+        finally:
+
+            await self.stop_and_wait(client)
 
 
     # ==========================
@@ -1208,9 +1417,6 @@ class Robot:
         on_update=None
     ):
 
-        # 分成两次90度旋转
-        # 每次旋转结束后重新检测环境
-
         for _ in range(2):
 
             success = await self.rotate(
@@ -1229,7 +1435,7 @@ class Robot:
 
 
     # ==========================
-    # 接近箱子
+    # 慢速接近箱子
     # ==========================
 
     async def approach_box(
@@ -1239,9 +1445,6 @@ class Robot:
         cancelled=None,
         on_update=None
     ):
-
-        # 如果已经接近箱子
-        # 不需要继续前进
 
         if self.is_close_to_wall():
 
@@ -1281,11 +1484,7 @@ class Robot:
     ):
 
         self.push_completed = False
-
         self.push_elapsed = 0.0
-
-        # 必须由上层任务确认已经识别
-        # BOX_left 并完成视觉对准
 
         if not aligned:
 
@@ -1306,8 +1505,6 @@ class Robot:
             self.set_motion_result(SENSOR_ERROR)
 
             return False
-
-        # 必须已经接近箱子
 
         if not self.has_box_contact():
 
@@ -1345,7 +1542,8 @@ class Robot:
                 mechanism_check=mechanism_check
             )
 
-            self.push_elapsed = (
+            self.push_elapsed = min(
+                PUSH_TIME,
                 self.last_motion_duration
             )
 
@@ -1365,8 +1563,8 @@ class Robot:
                 else:
 
                     print(
-                        "Tempo de movimento da caixa "
-                        "concluído."
+                        "Tempo de movimento "
+                        "da caixa concluído."
                     )
 
             else:
@@ -1383,7 +1581,8 @@ class Robot:
 
             if self.push_elapsed == 0:
 
-                self.push_elapsed = (
+                self.push_elapsed = min(
+                    PUSH_TIME,
                     monotonic() - start
                 )
 
@@ -1413,6 +1612,7 @@ class Robot:
     def get_push_status(self):
 
         return {
+
             "is_pushing": self.is_pushing,
 
             "completed": self.push_completed,
@@ -1428,12 +1628,13 @@ class Robot:
 
 
     # ==========================
-    # 获取机器人运动状态
+    # 获取机器人完整状态
     # ==========================
 
     def get_status(self):
 
         return {
+
             "motor_command": self.last_command,
 
             "motion_result": self.last_motion_result,

@@ -97,31 +97,24 @@ class PathPlanner:
 
         x, y = position
 
-        # 只允许使用当前已知地图
-        # 不直接读取完整迷宫
-
+        # ??????????A*??
         if not self.fog_map.is_navigation_walkable(
             x, y
         ):
-
             return False
 
-        # 检查动态障碍物
-
+        # ???????
         if self.fog_map.is_dynamic_obstacle(
-            position
+            x, y
         ):
-
             return False
 
-        # 未获得钥匙时禁止进入出口
+        # ?????????????
+        # ????QR15??
+        if position in EXIT_GATE:
 
-        if (
-            position in EXIT_GATE
-            and not self.fog_map.has_key
-        ):
-
-            return False
+            if not self.fog_map.exit_authorized:
+                return False
 
         return True
 
@@ -742,22 +735,28 @@ class PathPlanner:
 
     def plan_current_target(self):
 
-        # 当前位置未知时禁止直接执行网格规划
-
         if not self.fog_map.is_position_valid():
 
             self.fog_map.set_planned_path([])
 
             print(
-                "É necessário localizar "
-                "novamente o robô."
+                "A aguardar localizacao do robo."
             )
 
             return None
 
-        start = self.fog_map.robot_position
+        start = tuple(
+            self.fog_map.robot_position
+        )
+
+        heading = self.fog_map.heading
 
         goal = self.fog_map.current_target
+
+        # ????????????
+        if goal is None:
+
+            goal = self.fog_map.select_next_target()
 
         if goal is None:
 
@@ -765,39 +764,117 @@ class PathPlanner:
 
             return None
 
+        goal = tuple(goal)
+
         path = self.find_path(
             start,
-            goal
+            goal,
+            heading=heading
         )
 
-        self.fog_map.set_planned_path(
-            path if path is not None else []
+        if path is not None and len(path) > 1:
+
+            self.fog_map.set_planned_path(path)
+
+            print(f"Posicao atual: {start}")
+            print(f"Objetivo: {goal}")
+            print(f"Caminho A*: {path}")
+            print(f"Passos: {len(path) - 1}")
+
+            return path
+
+        # ???????????????
+        if self.fog_map.priority_target is not None:
+
+            self.fog_map.set_planned_path([])
+
+            return path
+
+        # ??????????????
+        if self.fog_map.mission_phase != "EXPLORATION":
+
+            self.fog_map.set_planned_path([])
+
+            return path
+
+        candidates = set(
+            self.fog_map.pending_targets
         )
 
-        if path is None:
+        # ??????????
+        if goal != start:
+
+            if goal not in self.fog_map.explored:
+
+                if goal not in self.fog_map.pending_targets:
+
+                    self.fog_map.pending_targets.append(goal)
+
+        # ???????????????
+        for y, row in enumerate(
+            self.fog_map.known_map
+        ):
+
+            for x, value in enumerate(row):
+
+                position = (x, y)
+
+                if value != 1:
+                    continue
+
+                if position == start:
+                    continue
+
+                if position in self.fog_map.completed_targets:
+                    continue
+
+                if position in self.fog_map.explored:
+                    continue
+
+                if self.is_walkable(position):
+
+                    candidates.add(position)
+
+        candidates = sorted(
+            position
+            for position in candidates
+            if position != start
+            and position not in self.fog_map.explored
+            and position not in self.fog_map.completed_targets
+            and self.is_walkable(position)
+        )
+
+        target, path, cost = self.find_best_target(
+            start,
+            candidates,
+            heading=heading,
+            exploration=False
+        )
+
+        if target is None or path is None:
+
+            self.fog_map.current_target = None
+
+            self.fog_map.set_planned_path([])
 
             print(
-                "Não existe um caminho conhecido "
-                "até ao objetivo."
+                "Sem caminho conhecido. "
+                "Exploracao Frontier necessaria."
             )
 
             return None
 
-        print(f"Posição atual: {start}")
+        self.fog_map.current_target = target
 
-        print(f"Objetivo: {goal}")
+        if target in self.fog_map.pending_targets:
 
-        print(f"Caminho: {path}")
+            self.fog_map.pending_targets.remove(target)
 
-        print(
-            f"Comprimento: "
-            f"{self.get_path_cost(path)}"
-        )
+        self.fog_map.set_planned_path(path)
 
-        print(
-            f"Custo ponderado: "
-            f"{self.last_cost:.2f}"
-        )
+        print(f"Novo objetivo acessivel: {target}")
+        print(f"Caminho A*: {path}")
+        print(f"Custo: {cost:.2f}")
 
         return path
 
@@ -954,45 +1031,59 @@ class PathPlanner:
 
         if not self.fog_map.has_key:
 
+            self.fog_map.set_planned_path([])
+
+            print("Chave ainda nao obtida.")
+
             return None
 
-        if not self.fog_map.is_qr_scanned(
-            "QR15"
-        ):
+        if not self.fog_map.exit_authorized:
+
+            self.fog_map.set_planned_path([])
 
             print(
-                "É necessário validar "
-                "a chave no QR15."
+                "E necessario validar a chave no QR15."
             )
 
             return None
 
         if not self.fog_map.is_position_valid():
 
+            self.fog_map.set_planned_path([])
+
             return None
 
         start = self.fog_map.robot_position
 
-        # 优先选择地图中的正式出口
-
         path = self.find_path(
             start,
-            EXIT
+            EXIT,
+            heading=self.fog_map.heading
         )
 
-        # 如果正式出口坐标暂时无法到达
-        # 寻找其他已知出口格子
-
+        # ??????????
+        # ?????????????
         if path is None:
 
             _, path, _ = self.find_best_target(
                 start,
-                sorted(EXIT_GATE)
+                sorted(EXIT_GATE),
+                heading=self.fog_map.heading
             )
 
         self.fog_map.set_planned_path(
             path if path is not None else []
         )
+
+        if path is not None:
+
+            print(f"Caminho final: {path}")
+
+        else:
+
+            print(
+                "Caminho para a saida ainda desconhecido."
+            )
 
         return path
 
@@ -1172,14 +1263,9 @@ class PathPlanner:
 
     def needs_replanning(self):
 
-        if not self.fog_map.is_position_valid():
-
-            return True
-
         path = self.fog_map.planned_path
 
         if not path:
-
             return True
 
         remaining = self.get_remaining_path(
@@ -1187,9 +1273,9 @@ class PathPlanner:
         )
 
         if not remaining:
-
             return True
 
+        # ??????????????
         if not self.validate_path(remaining):
 
             return True
@@ -1201,6 +1287,10 @@ class PathPlanner:
             if remaining[-1] != tuple(target):
 
                 return True
+
+        if len(remaining) <= 1:
+
+            return True
 
         return False
 

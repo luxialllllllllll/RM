@@ -1,24 +1,50 @@
 import random
 
-from maze import MAZE, START, EXIT, BOX
-from maze import QR_POSITIONS, ROWS, COLS
-from maze import is_walkable
+from maze import (
+    MAZE,
+    START,
+    EXIT,
+    BOX,
+    BOX_left,
+    BOX_right,
+    BOX_FINAL,
+    ROBOT_AFTER_PUSH,
+    BOX_PUSH_HEADING,
+    QR_POSITIONS,
+    QR_STOP_POSITIONS,
+    QR_HEADINGS,
+    BOX_QR_HEADINGS,
+    INITIAL_HEADING,
+    INITIAL_REVEAL_AREA,
+    EXIT_GATE,
+    EXIT_TARGET,
+    NORMAL_QRS,
+    SPECIAL_QRS,
+    BOX_QRS,
+    DIRECTIONS,
+    ROWS,
+    COLS,
+    is_walkable
+)
 
-from clues import CLUES
+from clues import (
+    CLUES,
+    get_clue,
+    should_unlock_region
+)
 
 from regions import (
     REGION_NAMES,
     get_region_cells,
     get_region_target,
-    choose_random_region
+    choose_random_region,
+    get_qr_region
 )
 
 
 # ==========================
 # 地图状态
 # ==========================
-
-EXIT_GATE = frozenset((x, y) for x in range(27, 30) for y in range(2))
 
 UNKNOWN = -1
 WALL = 0
@@ -27,48 +53,14 @@ EXPLORED = 2
 
 
 # ==========================
-# 机器人停车位置
-# 保留原来的坐标配置
+# 游戏任务阶段
 # ==========================
 
-QR_STOP_POSITIONS = {
-    "QR4": (10, 22),
-    "QR5": (15, 22),
-    "QR6": (15, 19),
-    "QR7": (15, 25),
-    "QR8": (20, 25),
-    "QR9": (20, 13),
-    "QR10": (14, 13),
-    "QR11": (14, 7),
-    "QR12": (22, 7),
-    "QR13": (22, 3),
-    "QR14": (17, 3),
-    "QR15": (28, 3),
-    "QR16": (19, 3),
-    "QR17": (17, 3)
-}
-
-
-# ==========================
-# 特殊二维码
-# 不参与普通随机奖励
-# ==========================
-
-SPECIAL_QRS = {
-    "QR13",
-    "QR15"
-}
-
-
-# ==========================
-# 动态箱子二维码
-# 不用于固定地图定位
-# ==========================
-
-BOX_QRS = {
-    "BOX_left",
-    "BOX_right"
-}
+EXPLORATION = "EXPLORATION"
+MECHANISM = "MECHANISM"
+EXIT_SEARCH = "EXIT_SEARCH"
+EXIT_AUTHORIZED = "EXIT_AUTHORIZED"
+FINISHED = "FINISHED"
 
 
 # ==========================
@@ -82,80 +74,108 @@ class FogMap:
         self.rng = random.Random(seed)
 
         # 机器人掌握的部分地图
+
         self.known_map = [
             [UNKNOWN for x in range(COLS)]
             for y in range(ROWS)
         ]
 
-        # 已获得的随机地图区域
-        self.unlocked_regions = set()
+        # 随机解锁区域
 
-        # 已经发放奖励的二维码
+        self.unlocked_regions = set()
         self.rewarded_qrs = set()
 
-        # 等待探索的目标
+        # 普通探索目标
+
         self.pending_targets = []
-
-        # 当前探索目标
         self.current_target = None
-
-        # 当前算法规划的路径
-        self.planned_path = []
-
-        # 机器人实际经过的轨迹
-        self.visited_path = []
-
-        # 已经完成的目标
         self.completed_targets = set()
 
-        # 已探索的格子
+        # 优先任务目标
+
+        self.priority_target = None
+
+        # 暂停普通探索时保存的目标
+
+        self.suspended_targets = []
+
+        # 路径记录
+
+        self.planned_path = []
+        self.visited_path = []
+        self.estimated_path = []
         self.explored = set()
 
-        # 已扫描的固定二维码
-        self.scanned_qrs = set()
+        # 二维码记录
 
-        # 二维码扫描历史
+        self.scanned_qrs = set()
+        self.scanned_box_qrs = set()
         self.qr_history = []
 
-        # 机器人当前位置
-        self.robot_position = START
-
-        # 最近识别的二维码
         self.last_qr = "START"
-
-        # 最近解锁的区域
         self.last_reward = None
 
-        # 已获得的二维码线索
         self.clues = {}
 
-        # 谜题状态
+        # 机器人位置与朝向
+
+        self.robot_position = START
+        self.heading = INITIAL_HEADING
+
+        # 位置是否具有可靠的定位参考
+
+        self.position_valid = True
+
+        self.position_source = "START"
+
+        self.last_confirmed_position = START
+
+        # 游戏任务状态
+
+        self.mission_phase = EXPLORATION
+
+        self.mechanism_found = False
+        self.mechanism_activated = False
+
         self.box_moved = False
         self.has_key = False
 
+        self.exit_authorized = False
+        self.finished = False
+
+        # 是否通过定时推动模拟机关成功
+
+        self.mechanism_simulated = False
+
         # 动态障碍物
+
         self.dynamic_obstacles = set()
 
-        # 箱子当前位置
         self.box_position = None
+        self.box_cells = set()
 
-        # 已识别的箱子二维码
-        self.scanned_box_qrs = set()
+        self.box_position_estimated = False
 
-        # 已确认具有旋转空间的位置
+        # 保留旧版导航接口
+        # 不再要求提前登记所有导航位置
+
         self.safe_turn_positions = set()
-
-        # 已确认的机器人中心导航位置
         self.navigation_positions = set()
 
-        # 是否启用实体导航模式
         self.physical_mode = False
 
-        # 初始化入口区域
-        self.reveal_area(9, 26, 11, 27)
+        # 初始化入口附近地图
 
-        # 初始化机器人位置
-        self.update_position(*START)
+        self.reveal_area(
+            *INITIAL_REVEAL_AREA
+        )
+
+        self.update_position(
+            *START,
+            heading=INITIAL_HEADING,
+            confirmed=True,
+            source="START"
+        )
 
 
     # ==========================
@@ -165,9 +185,8 @@ class FogMap:
     def in_bounds(self, x, y):
 
         return (
-            0 <= y < ROWS
-            and 0 <= x < COLS
-            and x < len(MAZE[y])
+            0 <= x < COLS
+            and 0 <= y < ROWS
         )
 
 
@@ -178,24 +197,28 @@ class FogMap:
     def get_cell(self, x, y):
 
         if not self.in_bounds(x, y):
+
             return WALL
 
         return self.known_map[y][x]
 
 
     # ==========================
-    # 更新已观测到的格子
+    # 更新观测到的格子
     # ==========================
 
     def observe_cell(self, x, y, value):
 
         if not self.in_bounds(x, y):
+
             return False
 
         if value not in (WALL, REVEALED):
+
             return False
 
         # 不覆盖已经探索的道路
+
         if self.known_map[y][x] == EXPLORED:
 
             return value == REVEALED
@@ -207,7 +230,6 @@ class FogMap:
 
     # ==========================
     # 解锁指定区域
-    # 仅用于初始化及游戏奖励
     # ==========================
 
     def reveal_area(self, x1, y1, x2, y2):
@@ -234,18 +256,17 @@ class FogMap:
 
 
     # ==========================
-    # 模拟机器人观测周围环境
-    # 仅用于电脑模拟
+    # 模拟观测周围环境
     # ==========================
 
     def observe_surroundings(self, radius=1):
 
+        # 实体模式不能直接读取完整地图
+        # 来代替真实传感器观测
+
         if self.physical_mode:
 
-            raise RuntimeError(
-                "Observação simulada indisponível "
-                "no modo físico."
-            )
+            return False
 
         x, y = self.robot_position
 
@@ -256,38 +277,119 @@ class FogMap:
             y + radius
         )
 
+        return True
+
 
     # ==========================
-    # 标记已经实际经过的格子
+    # 记录前方观测信息
     # ==========================
 
-    def is_exit_locked(self, x, y):
-        return (x, y) in EXIT_GATE and not self.has_key
+    def observe_front(
+        self,
+        obstacle=False,
+        distance=1,
+        permanent=False
+    ):
 
-    def mark_explored(self, x, y):
+        if not self.position_valid:
 
-        if self.is_exit_locked(x, y):
-            return False
+            return None
 
-        if not self.in_bounds(x, y):
-            return False
+        if self.heading not in range(4):
 
-        if (x, y) in self.dynamic_obstacles:
-            return False
+            return None
 
-        if self.physical_mode:
+        x, y = self.robot_position
 
-            # 实体模式不读取完整地图
-            # 位置必须由实际导航或定位确认
+        dx, dy = DIRECTIONS[self.heading]
 
-            if self.get_cell(x, y) == WALL:
-                return False
+        position = (
+            x + dx * distance,
+            y + dy * distance
+        )
+
+        if not self.in_bounds(*position):
+
+            return None
+
+        if obstacle:
+
+            # 已知墙壁不需要重复登记
+
+            if self.is_wall(*position):
+
+                return position
+
+            # 只有明确确认是固定墙壁
+            # 才修改静态地图
+
+            if permanent:
+
+                if not self.observe_cell(
+                    *position,
+                    WALL
+                ):
+
+                    self.add_obstacle(position)
+
+            else:
+
+                self.add_obstacle(position)
 
         else:
 
-            # 模拟模式检查真实地图
+            # 不直接覆盖已经确认的墙壁
+
+            if self.is_wall(*position):
+
+                return None
+
+            self.observe_cell(
+                *position,
+                REVEALED
+            )
+
+        return position
+
+
+    # ==========================
+    # 判断出口是否锁定
+    # ==========================
+
+    def is_exit_locked(self, x, y):
+
+        return (
+            (x, y) in EXIT_GATE
+            and not self.exit_authorized
+        )
+
+
+    # ==========================
+    # 标记已经探索的格子
+    # ==========================
+
+    def mark_explored(self, x, y):
+
+        if not self.in_bounds(x, y):
+
+            return False
+
+        if self.is_exit_locked(x, y):
+
+            return False
+
+        if self.is_dynamic_obstacle(x, y):
+
+            return False
+
+        if self.get_cell(x, y) == WALL:
+
+            return False
+
+        if not self.physical_mode:
 
             if not is_walkable(x, y):
+
                 return False
 
         self.known_map[y][x] = EXPLORED
@@ -298,10 +400,14 @@ class FogMap:
 
 
     # ==========================
-    # 记录实际经过的路径
+    # 记录已经经过的路径
     # ==========================
 
     def reveal_path(self, path):
+
+        if path is None:
+
+            return
 
         for x, y in path:
 
@@ -312,17 +418,26 @@ class FogMap:
     # 解锁指定区域
     # ==========================
 
-    def unlock_region(self, region_id):
+    def unlock_region(
+        self,
+        region_id,
+        add_target=True,
+        reward=True
+    ):
 
         if region_id in self.unlocked_regions:
+
             return None
 
         cells = get_region_cells(region_id)
 
         if not cells:
+
             return None
 
-        # 解锁区域内的道路和墙壁
+        # 区域解锁属于游戏奖励
+        # 允许读取该区域的预设地图
+
         for (x, y), value in cells.items():
 
             self.observe_cell(
@@ -333,28 +448,49 @@ class FogMap:
 
         self.unlocked_regions.add(region_id)
 
-        self.last_reward = region_id
+        if reward:
 
-        # 获取该区域的探索目标
-        target = get_region_target(region_id)
+            self.last_reward = region_id
 
-        if target is not None:
+        # 排除动态障碍物和锁定出口
+
+        blocked = self.get_dynamic_obstacles()
+
+        if not self.exit_authorized:
+
+            blocked.update(EXIT_GATE)
+
+        target = get_region_target(
+            region_id,
+            known_map=self.known_map,
+            blocked_positions=blocked
+        )
+
+        # 只有普通探索阶段才自动添加普通目标
+
+        if (
+            add_target
+            and target is not None
+            and self.mission_phase == EXPLORATION
+        ):
 
             self.add_target(target)
 
         print(
             f"Região desbloqueada: "
             f"{region_id} - "
-            f"{REGION_NAMES[region_id]}"
+            f"{REGION_NAMES.get(region_id, region_id)}"
         )
 
-        print(f"Novo objetivo: {target}")
+        if target is not None and add_target:
+
+            print(f"Novo objetivo: {target}")
 
         return target
 
 
     # ==========================
-    # 随机解锁一个普通区域
+    # 随机解锁普通区域
     # ==========================
 
     def unlock_random_region(self):
@@ -373,7 +509,11 @@ class FogMap:
 
             return None
 
-        return self.unlock_region(region_id)
+        return self.unlock_region(
+            region_id,
+            add_target=True,
+            reward=True
+        )
 
 
     # ==========================
@@ -383,23 +523,27 @@ class FogMap:
     def add_target(self, target):
 
         if target is None:
+
             return False
 
         target = tuple(target)
 
         if not self.is_known_walkable(*target):
+
             return False
 
         if target in self.completed_targets:
+
             return False
 
         if target in self.pending_targets:
+
             return False
 
         if target == self.current_target:
+
             return False
 
-        # 已经经过的目标不需要再次探索
         if target in self.explored:
 
             self.completed_targets.add(target)
@@ -408,7 +552,10 @@ class FogMap:
 
         self.pending_targets.append(target)
 
-        if self.current_target is None:
+        if (
+            self.current_target is None
+            and self.mission_phase == EXPLORATION
+        ):
 
             self.select_next_target()
 
@@ -417,16 +564,30 @@ class FogMap:
 
     # ==========================
     # 选择下一个探索目标
-    # 使用曼哈顿距离
     # ==========================
 
     def select_next_target(self):
+
+        # 优先任务始终优先
+
+        if self.priority_target is not None:
+
+            self.current_target = (
+                self.priority_target
+            )
+
+            return self.current_target
+
+        if self.mission_phase != EXPLORATION:
+
+            return self.current_target
 
         if self.current_target is not None:
 
             return self.current_target
 
-        # 移除已经经过的目标
+        # 移除已经完成的普通目标
+
         for target in self.pending_targets.copy():
 
             if target in self.explored:
@@ -435,7 +596,6 @@ class FogMap:
 
                 self.completed_targets.add(target)
 
-        # 排除当前被动态障碍物阻挡的目标
         candidates = [
             target
             for target in self.pending_targets
@@ -447,6 +607,9 @@ class FogMap:
             return None
 
         x, y = self.robot_position
+
+        # 使用曼哈顿距离选择最近目标
+        # 实际路径由 A* 计算
 
         target = min(
             candidates,
@@ -467,22 +630,54 @@ class FogMap:
 
     # ==========================
     # 设置优先任务目标
-    # 用于箱子任务及寻找出口
     # ==========================
 
-    def set_priority_target(self, target):
+    def set_priority_target(
+        self,
+        target,
+        allow_unknown=True
+    ):
+
+        if target is None:
+
+            return False
 
         target = tuple(target)
 
-        if not self.is_known_walkable(*target):
+        if not self.in_bounds(*target):
+
             return False
 
-        # 保存之前尚未完成的探索目标
+        if self.is_exit_locked(*target):
+
+            return False
+
+        if self.is_wall(*target):
+
+            return False
+
+        if target in self.dynamic_obstacles:
+
+            return False
+
+        # 允许将未知位置作为任务目标
+        # 但不允许 A* 直接穿越未知区域
+
+        if not allow_unknown:
+
+            if not self.is_known_walkable(*target):
+
+                return False
+
         previous = self.current_target
 
+        # 保存未完成的普通探索目标
+
         if (
-            previous is not None
+            self.mission_phase == EXPLORATION
+            and previous is not None
             and previous != target
+            and previous != self.priority_target
             and previous not in self.completed_targets
             and previous not in self.pending_targets
         ):
@@ -492,6 +687,8 @@ class FogMap:
         if target in self.pending_targets:
 
             self.pending_targets.remove(target)
+
+        self.priority_target = target
 
         self.current_target = target
 
@@ -503,27 +700,56 @@ class FogMap:
 
 
     # ==========================
-    # 判断是否到达目标
+    # 清除优先任务目标
+    # ==========================
+
+    def clear_priority_target(self):
+
+        if self.current_target == self.priority_target:
+
+            self.current_target = None
+
+        self.priority_target = None
+
+        self.planned_path.clear()
+
+
+    # ==========================
+    # 检查是否到达目标
     # ==========================
 
     def check_target_reached(self):
 
         if self.current_target is None:
+
+            return False
+
+        if not self.position_valid:
+
             return False
 
         if self.robot_position != self.current_target:
+
             return False
 
-        print(
-            f"Objetivo alcançado: "
-            f"{self.current_target}"
-        )
+        target = self.current_target
 
-        self.completed_targets.add(
-            self.current_target
-        )
+        # 机关和出口目标不能只根据坐标完成
+        # 必须由对应的二维码或任务事件确认
+
+        if self.mission_phase != EXPLORATION:
+
+            return True
+
+        print(f"Objetivo alcançado: {target}")
+
+        self.completed_targets.add(target)
 
         self.current_target = None
+
+        if self.priority_target == target:
+
+            self.priority_target = None
 
         self.planned_path.clear()
 
@@ -533,17 +759,80 @@ class FogMap:
 
 
     # ==========================
-    # 处理动态箱子二维码
-    # 不更新固定地图位置
-    # 不触发随机地图奖励
+    # 暂停普通探索任务
     # ==========================
 
-    def process_box_qr(self, qr_id):
+    def suspend_exploration(self):
 
-        if qr_id not in BOX_QRS:
-            return False
+        targets = self.pending_targets.copy()
 
-        self.scanned_box_qrs.add(qr_id)
+        if (
+            self.current_target is not None
+            and self.current_target != self.priority_target
+            and self.current_target not in targets
+        ):
+
+            targets.append(self.current_target)
+
+        for target in targets:
+
+            if target not in self.suspended_targets:
+
+                self.suspended_targets.append(target)
+
+        self.pending_targets.clear()
+
+        self.current_target = None
+
+        self.priority_target = None
+
+        self.planned_path.clear()
+
+        print("Exploração normal suspensa.")
+
+
+    # ==========================
+    # 恢复普通探索任务
+    # ==========================
+
+    def resume_exploration(self):
+
+        self.mission_phase = EXPLORATION
+
+        self.clear_priority_target()
+
+        targets = self.suspended_targets.copy()
+
+        self.suspended_targets.clear()
+
+        for target in targets:
+
+            self.add_target(target)
+
+        self.select_next_target()
+
+        print("Exploração normal retomada.")
+
+
+    # ==========================
+    # 保存二维码记录
+    # ==========================
+
+    def record_qr(self, qr_id):
+
+        if qr_id in BOX_QRS:
+
+            self.scanned_box_qrs.add(qr_id)
+
+        else:
+
+            self.scanned_qrs.add(qr_id)
+
+        clue = get_clue(qr_id)
+
+        if clue is not None:
+
+            self.clues[qr_id] = clue
 
         if qr_id != self.last_qr:
 
@@ -553,18 +842,89 @@ class FogMap:
 
         self.last_reward = None
 
-        print(
-            f"Código QR da caixa: {qr_id}"
-        )
+        self.planned_path.clear()
 
-        # 箱子的实际位置必须由主程序确认
-        # 不能仅凭二维码编号自动定位
+        print(f"Código QR registado: {qr_id}")
+
+
+    # ==========================
+    # 处理动态箱子二维码
+    # ==========================
+
+    def process_box_qr(self, qr_id):
+
+        if qr_id not in BOX_QRS:
+
+            return False
+
+        # 必须先发现机关
+
+        if not self.mechanism_found:
+
+            print("O mecanismo ainda não foi descoberto.")
+
+            return False
+
+        # 箱子移动后不能使用原始坐标重新定位
+
+        if self.box_moved:
+
+            self.record_qr(qr_id)
+
+            print("A caixa já foi deslocada.")
+
+            return True
+
+        # 记录箱子的初始位置
+
+        if self.box_position is None:
+
+            if not self.register_box(BOX):
+
+                return False
+
+        # 根据箱子两侧二维码进行逻辑定位
+
+        if qr_id == "BOX_right":
+
+            position = BOX_right
+
+        else:
+
+            position = BOX_left
+
+        heading = BOX_QR_HEADINGS[qr_id]
+
+        # 解锁箱子所在的任务区域
+
+        region_id = get_qr_region(qr_id)
+
+        if region_id is not None:
+
+            self.unlock_region(
+                region_id,
+                add_target=False,
+                reward=False
+            )
+
+        if not self.update_position(
+            *position,
+            heading=heading,
+            confirmed=True,
+            source=qr_id
+        ):
+
+            return False
+
+        self.record_qr(qr_id)
+
+        print(f"Código QR da caixa: {qr_id}")
 
         return True
 
 
     # ==========================
-    # 处理识别到的二维码
+    # 处理固定二维码
     # ==========================
 
     def process_qr(
@@ -574,123 +934,182 @@ class FogMap:
         path=None
     ):
 
-        # 动态箱子二维码单独处理
+        # 箱子二维码单独处理
+
         if qr_id in BOX_QRS:
 
             return self.process_box_qr(qr_id)
 
-        # 检查固定二维码是否有效
         if qr_id not in QR_POSITIONS:
 
             print("Código QR inválido.")
 
             return False
 
-        if qr_id == "QR13" and not self.box_moved:
-            return False
+        # 获取二维码对应的停车位置
 
-        # 实体模式必须提供已确认的位置
-        # 不允许仅凭二维码自动修改位置
         if robot_position is None:
 
-            if self.physical_mode:
-
-                print(
-                    "Posição física não confirmada."
-                )
-
-                return False
-
-            robot_position = QR_STOP_POSITIONS.get(
-                qr_id
+            robot_position = (
+                QR_STOP_POSITIONS.get(qr_id)
             )
 
         if robot_position is None:
+
             return False
 
         robot_position = tuple(robot_position)
 
         if not self.in_bounds(*robot_position):
+
             return False
 
         if robot_position in self.dynamic_obstacles:
+
             return False
 
-        if self.physical_mode:
+        if self.is_exit_locked(*robot_position):
 
-            if self.get_cell(*robot_position) == WALL:
+            return False
 
-                print("Posição inválida.")
+        if not is_walkable(*robot_position):
 
-                return False
+            print(
+                f"Posição inválida: {robot_position}"
+            )
 
-        else:
+            return False
 
-            if not is_walkable(*robot_position):
+        # 记录已经确认经过的路径
+        # 不自动补全两个二维码之间的未知路线
 
-                print(
-                    f"Posição inválida: "
-                    f"{robot_position}"
-                )
-
-                return False
-
-        # 记录机器人实际经过的路径
         if path is not None:
 
             self.reveal_path(path)
 
-        # 更新机器人位置
-        if not self.update_position(*robot_position):
+        # 固定二维码作为定位参考
+
+        self.observe_cell(
+            *robot_position,
+            REVEALED
+        )
+
+        heading = QR_HEADINGS.get(qr_id)
+
+        if not self.update_position(
+            *robot_position,
+            heading=heading,
+            confirmed=True,
+            source=qr_id
+        ):
 
             return False
 
-        # 保存二维码识别记录
-        if qr_id != "QR15" or self.has_key:
-            self.scanned_qrs.add(qr_id)
+        self.record_qr(qr_id)
 
-        # 保存二维码对应的线索
-        if qr_id in CLUES:
+        # ==========================
+        # 普通探索二维码
+        # ==========================
 
-            self.clues[qr_id] = CLUES[qr_id]
+        if should_unlock_region(qr_id):
 
-        if qr_id != self.last_qr:
+            if qr_id not in self.rewarded_qrs:
 
-            self.qr_history.append(qr_id)
+                self.rewarded_qrs.add(qr_id)
 
-        self.last_qr = qr_id
+                self.unlock_random_region()
 
-        self.last_reward = None
+            else:
 
-        print(f"Código QR registado: {qr_id}")
+                print(
+                    "Código QR já registado. "
+                    "Sem nova recompensa."
+                )
+
+        # ==========================
+        # QR13：启动机关任务
+        # ==========================
+
+        elif qr_id == "QR13":
+
+            if not self.mechanism_found:
+
+                self.start_mechanism()
+
+        # ==========================
+        # 箱子绕行线索
+        # ==========================
+
+        elif qr_id in (
+            "QR14",
+            "QR16",
+            "QR17"
+        ):
+
+            if self.mechanism_found:
+
+                region_id = get_qr_region(qr_id)
+
+                if region_id is not None:
+
+                    self.unlock_region(
+                        region_id,
+                        add_target=False,
+                        reward=False
+                    )
+
+        # ==========================
+        # QR18：出口辅助定位
+        # ==========================
+
+        elif qr_id == "QR18":
+
+            if self.has_key:
+
+                print(
+                    "Pista da saída encontrada."
+                )
+
+                # 只解锁二维码附近的道路
+                # 不直接显示整个出口区域
+
+                x, y = robot_position
+
+                self.reveal_area(
+                    x - 1,
+                    y - 1,
+                    x + 1,
+                    y + 1
+                )
+
+                self.set_priority_target(
+                    EXIT_TARGET,
+                    allow_unknown=True
+                )
+
+        # ==========================
+        # QR15：出口钥匙验证
+        # ==========================
+
+        elif qr_id == "QR15":
+
+            if self.has_key:
+
+                self.authorize_exit()
+
+            else:
+
+                print(
+                    "Saída bloqueada. "
+                    "É necessário obter a chave."
+                )
+
+        self.planned_path.clear()
 
         print(
             f"Posição do robô: "
             f"{self.robot_position}"
         )
-
-        # 特殊二维码不触发随机奖励
-        if qr_id in SPECIAL_QRS:
-
-            print("Código QR especial.")
-
-        # 首次扫描普通二维码
-        elif qr_id not in self.rewarded_qrs:
-
-            self.rewarded_qrs.add(qr_id)
-
-            self.unlock_random_region()
-
-        # 重复扫描不再发放奖励
-        else:
-
-            print(
-                "Código QR já registado. "
-                "Sem nova recompensa."
-            )
-
-        # 地图信息改变后重新规划路线
-        self.planned_path.clear()
 
         print(
             f"Exploração: "
@@ -706,32 +1125,129 @@ class FogMap:
 
 
     # ==========================
+    # 启动机关任务
+    # ==========================
+
+    def start_mechanism(self):
+
+        if self.mechanism_found:
+
+            return False
+
+        self.suspend_exploration()
+
+        self.mechanism_found = True
+
+        self.mission_phase = MECHANISM
+
+        # 解锁机关区域
+
+        region_id = get_qr_region("QR13")
+
+        if region_id is not None:
+
+            self.unlock_region(
+                region_id,
+                add_target=False,
+                reward=False
+            )
+
+        # 下一目标是箱子右侧
+
+        self.set_priority_target(
+            BOX_right,
+            allow_unknown=True
+        )
+
+        print("Mecanismo descoberto!")
+
+        print("Novo objetivo: encontrar a caixa.")
+
+        return True
+
+
+    # ==========================
     # 更新机器人位置
     # ==========================
 
-    def update_position(self, x, y):
-
-        if not self.mark_explored(x, y):
-            return False
+    def update_position(
+        self,
+        x,
+        y,
+        heading=None,
+        confirmed=True,
+        source="MOVEMENT"
+    ):
 
         position = (x, y)
 
+        if not self.in_bounds(x, y):
+
+            return False
+
+        if self.is_exit_locked(x, y):
+
+            return False
+
+        if position in self.dynamic_obstacles:
+
+            return False
+
+        if self.is_wall(x, y):
+
+            return False
+
+        if not self.physical_mode:
+
+            if not is_walkable(x, y):
+
+                return False
+
+        if heading is not None:
+
+            if heading not in range(4):
+
+                return False
+
+        # 确认位置才能登记为已探索
+
+        if confirmed:
+
+            if not self.mark_explored(x, y):
+
+                return False
+
         self.robot_position = position
 
-        # 保存位置记录
-        if (
-            not self.visited_path
-            or self.visited_path[-1] != position
-        ):
+        if heading is not None:
 
-            self.visited_path.append(position)
+            self.heading = heading
 
-        # 实体模式登记已经实际经过的位置
-        if self.physical_mode:
+        self.position_valid = confirmed
 
-            self.navigation_positions.add(
-                position
-            )
+        self.position_source = source
+
+        if confirmed:
+
+            self.last_confirmed_position = position
+
+            self.navigation_positions.add(position)
+
+            if (
+                not self.visited_path
+                or self.visited_path[-1] != position
+            ):
+
+                self.visited_path.append(position)
+
+        else:
+
+            if (
+                not self.estimated_path
+                or self.estimated_path[-1] != position
+            ):
+
+                self.estimated_path.append(position)
 
         self.check_target_reached()
 
@@ -739,7 +1255,134 @@ class FogMap:
 
 
     # ==========================
-    # 判断格子是否已经探索
+    # 更新估计位置
+    # ==========================
+
+    def update_estimated_position(
+        self,
+        position,
+        heading=None,
+        source="ESTIMATED"
+    ):
+
+        return self.update_position(
+            *position,
+            heading=heading,
+            confirmed=False,
+            source=source
+        )
+
+
+    # ==========================
+    # 通过二维码重新定位
+    # ==========================
+
+    def relocalize(self, qr_id):
+
+        if qr_id in BOX_QRS:
+
+            return self.process_box_qr(qr_id)
+
+        position = QR_STOP_POSITIONS.get(qr_id)
+
+        heading = QR_HEADINGS.get(qr_id)
+
+        if position is None:
+
+            return False
+
+        if not self.update_position(
+            *position,
+            heading=heading,
+            confirmed=True,
+            source=qr_id
+        ):
+
+            return False
+
+        self.estimated_path.clear()
+
+        self.planned_path.clear()
+
+        print(
+            f"Posição atualizada através de {qr_id}."
+        )
+
+        return True
+
+
+    # ==========================
+    # 标记位置不确定
+    # ==========================
+
+    def invalidate_position(
+        self,
+        source="UNKNOWN"
+    ):
+
+        self.position_valid = False
+
+        self.position_source = source
+
+        self.planned_path.clear()
+
+        print(
+            "Posição do robô não confirmada."
+        )
+
+
+    # ==========================
+    # 获取位置可信状态
+    # ==========================
+
+    def is_position_valid(self):
+
+        return self.position_valid
+
+
+    # ==========================
+    # 获取定位信息
+    # ==========================
+
+    def get_position_info(self):
+
+        return {
+            "position": self.robot_position,
+            "heading": self.heading,
+            "confirmed": self.position_valid,
+            "source": self.position_source,
+            "last_confirmed": (
+                self.last_confirmed_position
+            )
+        }
+
+
+    # ==========================
+    # 更新机器人朝向
+    # ==========================
+
+    def update_heading(self, heading):
+
+        if heading not in range(4):
+
+            return False
+
+        self.heading = heading
+
+        return True
+
+
+    # ==========================
+    # 获取机器人朝向
+    # ==========================
+
+    def get_heading(self):
+
+        return self.heading
+
+
+    # ==========================
+    # 判断格子状态
     # ==========================
 
     def is_explored(self, x, y):
@@ -747,27 +1390,15 @@ class FogMap:
         return self.get_cell(x, y) == EXPLORED
 
 
-    # ==========================
-    # 判断格子是否已经解锁
-    # ==========================
-
     def is_revealed(self, x, y):
 
         return self.get_cell(x, y) == REVEALED
 
 
-    # ==========================
-    # 判断格子是否未知
-    # ==========================
-
     def is_unknown(self, x, y):
 
         return self.get_cell(x, y) == UNKNOWN
 
-
-    # ==========================
-    # 判断格子是否为已知墙壁
-    # ==========================
 
     def is_wall(self, x, y):
 
@@ -775,16 +1406,20 @@ class FogMap:
 
 
     # ==========================
-    # 判断已知道路是否可以通行
-    # 同时考虑动态障碍物
+    # 判断已知道路是否可通行
     # ==========================
 
     def is_known_walkable(self, x, y):
 
-        if self.is_exit_locked(x, y):
+        if not self.in_bounds(x, y):
+
             return False
 
-        if (x, y) in self.dynamic_obstacles:
+        if self.is_exit_locked(x, y):
+
+            return False
+
+        if self.is_dynamic_obstacle(x, y):
 
             return False
 
@@ -808,7 +1443,7 @@ class FogMap:
 
 
     # ==========================
-    # 保存算法规划的路径
+    # 保存规划路径
     # ==========================
 
     def set_planned_path(self, path):
@@ -821,7 +1456,25 @@ class FogMap:
 
 
     # ==========================
-    # 动态障碍物管理
+    # 获取规划路径
+    # ==========================
+
+    def get_planned_path(self):
+
+        return self.planned_path.copy()
+
+
+    # ==========================
+    # 清除规划路径
+    # ==========================
+
+    def clear_planned_path(self):
+
+        self.planned_path.clear()
+
+
+    # ==========================
+    # 添加动态障碍物
     # ==========================
 
     def add_obstacle(self, position):
@@ -829,22 +1482,25 @@ class FogMap:
         position = tuple(position)
 
         if not self.in_bounds(*position):
+
             return False
 
         if position == self.robot_position:
+
             return False
 
         self.dynamic_obstacles.add(position)
 
-        # 如果当前目标被阻挡
-        # 将其放回等待目标列表
-        if position == self.current_target:
+        # 普通目标被阻挡时重新选择目标
+
+        if (
+            position == self.current_target
+            and position != self.priority_target
+        ):
 
             if position not in self.pending_targets:
 
-                self.pending_targets.append(
-                    position
-                )
+                self.pending_targets.append(position)
 
             self.current_target = None
 
@@ -859,19 +1515,41 @@ class FogMap:
         return True
 
 
+    # ==========================
+    # 删除动态障碍物
+    # ==========================
+
     def remove_obstacle(self, position):
 
         position = tuple(position)
+
+        # 箱子占据的位置必须通过箱子更新函数删除
+
+        if position in self.box_cells:
+
+            return False
 
         self.dynamic_obstacles.discard(position)
 
         self.planned_path.clear()
 
+        return True
+
+
+    # ==========================
+    # 判断动态障碍物
+    # ==========================
 
     def is_dynamic_obstacle(self, x, y):
 
-        return (x, y) in self.dynamic_obstacles
+        return (
+            (x, y) in self.dynamic_obstacles
+        )
 
+
+    # ==========================
+    # 获取动态障碍物
+    # ==========================
 
     def get_dynamic_obstacles(self):
 
@@ -879,40 +1557,70 @@ class FogMap:
 
 
     # ==========================
-    # 箱子位置管理
+    # 登记箱子位置
     # ==========================
 
-    def register_box(self, position=BOX):
+    def register_box(
+        self,
+        position=BOX,
+        occupied_cells=None
+    ):
 
         position = tuple(position)
 
-        if not self.in_bounds(*position):
-            return False
+        if occupied_cells is None:
 
-        if position == self.robot_position:
-            return False
+            cells = {position}
 
-        if self.is_wall(*position):
-            return False
+        else:
 
-        if self.box_position == position:
-            return True
+            cells = {
+                tuple(p)
+                for p in occupied_cells
+            }
 
-        if position in self.dynamic_obstacles:
-            return False
+            cells.add(position)
 
-        # 添加新的箱子障碍物
-        if not self.add_obstacle(position):
-            return False
+        # 检查箱子占据的全部位置
 
-        # 移除旧的箱子位置
-        if self.box_position is not None:
+        for cell in cells:
 
-            self.remove_obstacle(
-                self.box_position
-            )
+            if not self.in_bounds(*cell):
+
+                return False
+
+            if not is_walkable(*cell):
+
+                return False
+
+            if cell == self.robot_position:
+
+                return False
+
+            if (
+                cell in self.dynamic_obstacles
+                and cell not in self.box_cells
+            ):
+
+                return False
+
+        # 删除箱子旧的占用范围
+
+        self.dynamic_obstacles.difference_update(
+            self.box_cells
+        )
+
+        # 登记箱子新的占用范围
+
+        self.box_cells = cells
+
+        self.dynamic_obstacles.update(cells)
 
         self.box_position = position
+
+        self.box_position_estimated = False
+
+        self.planned_path.clear()
 
         print(
             f"Caixa localizada: {position}"
@@ -923,49 +1631,105 @@ class FogMap:
 
     # ==========================
     # 更新箱子位置
-    # 必须在推动结果得到确认后调用
     # ==========================
 
-    def update_box_position(self, new_position):
+    def update_box_position(
+        self,
+        new_position,
+        occupied_cells=None,
+        estimated=True
+    ):
+
+        if self.box_position is None:
+
+            return False
 
         new_position = tuple(new_position)
 
-        if self.box_position is None:
-            return False
-
-        if not self.in_bounds(*new_position):
-            return False
-
-        if new_position == self.robot_position:
-            return False
-
         if new_position == self.box_position:
-            return False
-
-        if self.get_cell(*new_position) not in (
-            REVEALED,
-            EXPLORED
-        ):
-
-            return False
-
-        if new_position in self.dynamic_obstacles:
 
             return False
 
         old_position = self.box_position
 
-        # 登记箱子的新位置
-        if not self.add_obstacle(new_position):
+        old_cells = self.box_cells.copy()
 
-            return False
+        # 如果没有提供新的占用范围
+        # 保持箱子原来的形状并进行平移
 
-        # 移除箱子的旧位置
-        self.remove_obstacle(old_position)
+        if occupied_cells is None:
+
+            dx = new_position[0] - old_position[0]
+
+            dy = new_position[1] - old_position[1]
+
+            new_cells = {
+                (x + dx, y + dy)
+                for x, y in old_cells
+            }
+
+        else:
+
+            new_cells = {
+                tuple(p)
+                for p in occupied_cells
+            }
+
+        new_cells.add(new_position)
+
+        # 验证新的箱子位置
+
+        for cell in new_cells:
+
+            if not self.in_bounds(*cell):
+
+                return False
+
+            if not is_walkable(*cell):
+
+                return False
+
+            if cell == self.robot_position:
+
+                return False
+
+            if (
+                cell in self.dynamic_obstacles
+                and cell not in old_cells
+            ):
+
+                return False
+
+        # 更新动态障碍物
+
+        self.dynamic_obstacles.difference_update(
+            old_cells
+        )
+
+        self.dynamic_obstacles.update(
+            new_cells
+        )
+
+        self.box_cells = new_cells
 
         self.box_position = new_position
 
+        self.box_position_estimated = estimated
+
         self.box_moved = True
+
+        # 箱子原来占据的道路恢复可通行
+        # 但不直接标记为机器人已经探索
+
+        if not estimated:
+
+            for x, y in old_cells - new_cells:
+
+                self.observe_cell(
+                    x,
+                    y,
+                    REVEALED
+                )
 
         self.planned_path.clear()
 
@@ -973,6 +1737,12 @@ class FogMap:
             f"Nova posição da caixa: "
             f"{new_position}"
         )
+
+        if estimated:
+
+            print(
+                "Posição da caixa estimada."
+            )
 
         return True
 
@@ -987,33 +1757,166 @@ class FogMap:
 
 
     # ==========================
-    # 钥匙管理
+    # 获取箱子占据的位置
     # ==========================
 
-    def obtain_key(self):
+    def get_box_cells(self):
 
-        # 必须确认箱子已经移动
-        if not self.box_moved:
+        return self.box_cells.copy()
+
+
+    # ==========================
+    # 完成推动任务
+    # ==========================
+
+    def complete_push(
+        self,
+        success,
+        box_position=BOX_FINAL,
+        robot_position=ROBOT_AFTER_PUSH,
+        occupied_cells=None,
+        simulated=False
+    ):
+
+        if not success:
+
+            self.invalidate_position(
+                source="PUSH_FAILED"
+            )
 
             print(
-                "O puzzle ainda não foi resolvido."
+                "Não foi possível concluir "
+                "o movimento da caixa."
             )
 
             return False
 
-        # 必须识别钥匙二维码
-        if "QR13" not in self.scanned_qrs:
+        if not self.mechanism_found:
+
+            return False
+
+        if "BOX_left" not in self.scanned_box_qrs:
+
+            return False
+
+        if self.mechanism_activated:
+
+            return False
+
+        robot_position = tuple(robot_position)
+
+        if not self.in_bounds(*robot_position):
+
+            return False
+
+        if not is_walkable(*robot_position):
+
+            return False
+
+        # 推动后的位置不能直接视为精确定位
+
+        if not self.update_box_position(
+            box_position,
+            occupied_cells=occupied_cells,
+            estimated=simulated
+        ):
+
+            self.invalidate_position(
+                source="PUSH_POSITION_ERROR"
+            )
+
+            return False
+
+        if not self.update_estimated_position(
+            robot_position,
+            heading=BOX_PUSH_HEADING,
+            source="AFTER_PUSH"
+        ):
+
+            self.invalidate_position(
+                source="PUSH_POSITION_ERROR"
+            )
+
+            return False
+
+        self.mechanism_activated = True
+
+        self.mechanism_simulated = simulated
+
+        self.planned_path.clear()
+
+        if simulated:
 
             print(
-                "Código QR da chave não encontrado."
+                "Ativação simulada do mecanismo."
+            )
+
+        else:
+
+            print(
+                "Mecanismo ativado."
+            )
+
+        return self.obtain_key()
+
+
+    # ==========================
+    # 获取虚拟钥匙
+    # ==========================
+
+    def obtain_key(self):
+
+        if self.has_key:
+
+            return True
+
+        # 必须先发现机关
+
+        if not self.mechanism_found:
+
+            print(
+                "O mecanismo ainda não foi descoberto."
+            )
+
+            return False
+
+        # 必须先完成推动任务
+
+        if not self.box_moved:
+
+            print(
+                "A caixa ainda não foi deslocada."
+            )
+
+            return False
+
+        # 必须确认机关任务成功
+
+        if not self.mechanism_activated:
+
+            print(
+                "O mecanismo ainda não foi ativado."
+            )
+
+            return False
+
+        # 必须读取过箱子左侧二维码
+
+        if "BOX_left" not in self.scanned_box_qrs:
+
+            print(
+                "Código BOX_left não encontrado."
             )
 
             return False
 
         self.has_key = True
+
         self.planned_path.clear()
 
         print("Chave obtida!")
+
+        self.start_exit_search()
 
         return True
 
@@ -1028,7 +1931,116 @@ class FogMap:
 
 
     # ==========================
-    # 登记已确认的中心导航位置
+    # 开始寻找出口
+    # ==========================
+
+    def start_exit_search(self):
+
+        if not self.has_key:
+
+            return False
+
+        if self.exit_authorized:
+
+            return False
+
+        self.mission_phase = EXIT_SEARCH
+
+        self.clear_priority_target()
+
+        # 不清除已经探索的地图
+        # 不清除二维码和历史路径
+        # 不直接解锁整个出口区域
+
+        self.set_priority_target(
+            EXIT_TARGET,
+            allow_unknown=True
+        )
+
+        print(
+            "Novo objetivo: encontrar a saída."
+        )
+
+        print(
+            "A calcular um novo caminho "
+            "com base no mapa conhecido."
+        )
+
+        return True
+
+
+    # ==========================
+    # 验证钥匙并解锁出口
+    # ==========================
+
+    def authorize_exit(self):
+
+        if not self.has_key:
+
+            return False
+
+        if "QR15" not in self.scanned_qrs:
+
+            return False
+
+        # 必须在获得钥匙后实际读取 QR15
+        # 不能使用之前保存的扫描记录直接开门
+
+        if self.last_qr != "QR15":
+
+            return False
+
+        self.exit_authorized = True
+
+        self.mission_phase = EXIT_AUTHORIZED
+
+        # 出口验证成功后解锁出口区域
+
+        region_id = get_qr_region("QR15")
+
+        if region_id is not None:
+
+            self.unlock_region(
+                region_id,
+                add_target=False,
+                reward=False
+            )
+
+        self.clear_priority_target()
+
+        self.set_priority_target(
+            EXIT,
+            allow_unknown=False
+        )
+
+        print("Chave validada com sucesso.")
+
+        print("Saída desbloqueada!")
+
+        return True
+
+
+    # ==========================
+    # 获取出口授权状态
+    # ==========================
+
+    def is_exit_authorized(self):
+
+        return self.exit_authorized
+
+
+    # ==========================
+    # 获取当前任务阶段
+    # ==========================
+
+    def get_mission_phase(self):
+
+        return self.mission_phase
+
+
+    # ==========================
+    # 登记确认的导航位置
+    # 保留旧版兼容接口
     # ==========================
 
     def register_navigation_position(
@@ -1042,15 +2054,14 @@ class FogMap:
 
             return False
 
-        self.navigation_positions.add(
-            position
-        )
+        self.navigation_positions.add(position)
 
         return True
 
 
     # ==========================
-    # 登记已确认的安全旋转位置
+    # 登记旋转位置
+    # 保留旧版兼容接口
     # ==========================
 
     def register_safe_turn(self, position):
@@ -1067,7 +2078,7 @@ class FogMap:
 
 
     # ==========================
-    # 移除不再安全的旋转位置
+    # 删除旋转位置记录
     # ==========================
 
     def remove_safe_turn(self, position):
@@ -1078,7 +2089,7 @@ class FogMap:
 
 
     # ==========================
-    # 判断当前位置是否允许旋转
+    # 判断逻辑位置是否允许旋转
     # ==========================
 
     def can_rotate(self, position=None):
@@ -1089,36 +2100,24 @@ class FogMap:
 
         position = tuple(position)
 
-        return (
-            position in self.safe_turn_positions
+        # 不再要求提前登记旋转位置
+        # 实际旋转安全由 robot.py 检测
 
-            and self.is_known_walkable(
-                *position
-            )
+        return self.is_known_walkable(
+            *position
         )
 
 
     # ==========================
-    # 判断机器人是否可以导航至指定位置
-    # A* 使用此方法
+    # 判断位置是否允许导航
     # ==========================
 
     def is_navigation_walkable(self, x, y):
 
-        if not self.is_known_walkable(x, y):
+        # A* 允许规划所有已知可通行道路
+        # 不要求机器人已经经过该位置
 
-            return False
-
-        # 电脑模拟使用普通网格
-        if not self.physical_mode:
-
-            return True
-
-        # 实体机器人只允许已确认的导航位置
-        return (
-            (x, y)
-            in self.navigation_positions
-        )
+        return self.is_known_walkable(x, y)
 
 
     # ==========================
@@ -1141,7 +2140,7 @@ class FogMap:
 
 
     # ==========================
-    # 启用电脑模拟模式
+    # 启用逻辑地图测试模式
     # ==========================
 
     def enable_simulation_mode(self):
@@ -1156,7 +2155,7 @@ class FogMap:
 
 
     # ==========================
-    # 获取已获得的线索
+    # 获取二维码线索
     # ==========================
 
     def get_clues(self):
@@ -1176,9 +2175,18 @@ class FogMap:
         )
 
         if total == 0:
-            return 0
 
-        return len(self.explored) / total * 100
+            return 0.0
+
+        explored_count = sum(
+            1
+            for x, y in self.explored
+            if is_walkable(x, y)
+        )
+
+        return (
+            explored_count / total
+        ) * 100
 
 
     # ==========================
@@ -1192,20 +2200,54 @@ class FogMap:
 
             for y in range(ROWS)
 
-            for x in range(
-                min(COLS, len(MAZE[y]))
-            )
+            for x in range(COLS)
         )
 
+        total = ROWS * COLS
+
+        if total == 0:
+
+            return 0.0
+
+        return (
+            known / total
+        ) * 100
+
+
+    # ==========================
+    # 获取已知道路百分比
+    # ==========================
+
+    def get_known_walkable_progress(self):
+
         total = sum(
-            len(row)
+            row.count("1")
             for row in MAZE
         )
 
         if total == 0:
-            return 0
 
-        return known / total * 100
+            return 0.0
+
+        known = sum(
+            1
+
+            for y in range(ROWS)
+
+            for x in range(COLS)
+
+            if (
+                is_walkable(x, y)
+                and self.get_cell(x, y) in (
+                    REVEALED,
+                    EXPLORED
+                )
+            )
+        )
+
+        return (
+            known / total
+        ) * 100
 
 
     # ==========================
@@ -1218,16 +2260,90 @@ class FogMap:
 
 
     # ==========================
+    # 获取二维码扫描数量
+    # ==========================
+
+    def get_scanned_count(self):
+
+        return (
+            len(self.scanned_qrs)
+            + len(self.scanned_box_qrs)
+        )
+
+
+    # ==========================
+    # 获取游戏统计数据
+    # ==========================
+
+    def get_statistics(self):
+
+        return {
+            "exploration_progress": (
+                self.get_progress()
+            ),
+
+            "known_progress": (
+                self.get_known_progress()
+            ),
+
+            "known_walkable_progress": (
+                self.get_known_walkable_progress()
+            ),
+
+            "scanned_qrs": (
+                self.get_scanned_count()
+            ),
+
+            "unlocked_regions": (
+                len(self.unlocked_regions)
+            ),
+
+            "visited_cells": (
+                len(self.explored)
+            ),
+
+            "path_length": (
+                len(self.visited_path)
+            ),
+
+            "has_key": self.has_key,
+
+            "box_moved": self.box_moved,
+
+            "mechanism_activated": (
+                self.mechanism_activated
+            ),
+
+            "mechanism_simulated": (
+                self.mechanism_simulated
+            ),
+
+            "exit_authorized": (
+                self.exit_authorized
+            ),
+
+            "position_valid": (
+                self.position_valid
+            ),
+
+            "mission_phase": (
+                self.mission_phase
+            ),
+
+            "finished": self.finished
+        }
+
+
+    # ==========================
     # 确认到达出口
     # ==========================
 
-    def reach_exit(self):
+    def reach_exit(
+        self,
+        confirmed=False
+    ):
 
-        if self.robot_position != EXIT:
-
-            return False
-
-        if not self.has_key or "QR15" not in self.scanned_qrs:
+        if not self.has_key:
 
             print(
                 "A saída necessita de uma chave."
@@ -1235,9 +2351,36 @@ class FogMap:
 
             return False
 
-        print(
-            "Escape Room concluído!"
-        )
+        if not self.exit_authorized:
+
+            print(
+                "A saída ainda não foi autorizada."
+            )
+
+            return False
+
+        if self.robot_position != EXIT:
+
+            return False
+
+        # 实体模式不能仅凭估计坐标结束游戏
+
+        if self.physical_mode and not confirmed:
+
+            print(
+                "Chegada física à saída "
+                "ainda não confirmada."
+            )
+
+            return False
+
+        self.finished = True
+
+        self.mission_phase = FINISHED
+
+        self.clear_priority_target()
+
+        print("Escape Room concluído!")
 
         return True
 

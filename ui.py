@@ -1,8 +1,10 @@
 import pygame
 import cv2
 
+from time import monotonic
+from math import ceil
+
 from maze import (
-    MAZE,
     ROWS,
     COLS,
     START,
@@ -15,6 +17,11 @@ from fog_map import (
     WALL,
     REVEALED,
     EXPLORED
+)
+
+from clues import (
+    get_clue,
+    get_game_message
 )
 
 
@@ -37,6 +44,10 @@ MAP_X = 850
 MAP_Y = 115
 
 CELL_SIZE = 17
+
+POPUP_DURATION = 5.0
+
+PUSH_DURATION = 40.0
 
 
 # ==========================
@@ -79,6 +90,8 @@ PATH_COLOR = (0, 229, 255)
 
 VISITED_COLOR = (65, 155, 220)
 
+ESTIMATED_COLOR = (125, 160, 180)
+
 TARGET_COLOR = (190, 130, 255)
 
 FRONTIER_COLOR = (255, 150, 65)
@@ -90,6 +103,146 @@ KEY_COLOR = (255, 220, 80)
 SUCCESS_COLOR = (65, 220, 130)
 
 ERROR_COLOR = (255, 85, 100)
+
+MECHANISM_COLOR = (185, 110, 255)
+
+WARNING_COLOR = (255, 170, 65)
+
+
+# ==========================
+# 方向名称
+# ==========================
+
+DIRECTION_NAMES = {
+
+    0: "Norte",
+    1: "Este",
+    2: "Sul",
+    3: "Oeste",
+
+    "NORTH": "Norte",
+    "EAST": "Este",
+    "SOUTH": "Sul",
+    "WEST": "Oeste"
+}
+
+
+DIRECTION_VECTORS = {
+
+    0: (0, -1),
+    1: (1, 0),
+    2: (0, 1),
+    3: (-1, 0),
+
+    "NORTH": (0, -1),
+    "EAST": (1, 0),
+    "SOUTH": (0, 1),
+    "WEST": (-1, 0)
+}
+
+
+# ==========================
+# 游戏状态名称
+# ==========================
+
+STATE_NAMES = {
+
+    "INITIALIZING": "A inicializar",
+
+    "IDLE": "Em espera",
+
+    "EXPLORING": "A explorar",
+
+    "EXPLORATION": "Exploração",
+
+    "MOVING": "Em movimento",
+
+    "FORWARD": "A avançar",
+
+    "TURNING": "A rodar",
+
+    "SCANNING": "A ler código QR",
+
+    "OBSERVE": "A observar",
+
+    "PLANNING": "A planear",
+
+    "MECHANISM": "Mecanismo",
+
+    "FIND_BOX": "A procurar a caixa",
+
+    "BYPASS": "A contornar a caixa",
+
+    "BYPASS_QR16": "A procurar QR16",
+
+    "BYPASS_QR14": "A procurar QR14",
+
+    "BYPASS_QR17": "A procurar QR17",
+
+    "SEEK_LEFT": "A procurar BOX_left",
+
+    "ALIGN": "A alinhar a caixa",
+
+    "ALIGNING": "A alinhar a caixa",
+
+    "CHECK_PUSH": "A verificar condições",
+
+    "PUSH": "A empurrar a caixa",
+
+    "PUSHING": "A empurrar a caixa",
+
+    "VERIFY": "A verificar mecanismo",
+
+    "FIND_KEY": "A obter a chave",
+
+    "KEY_OBTAINED": "Chave obtida",
+
+    "RETREAT": "A recuar",
+
+    "REPLANNING": "A recalcular caminho",
+
+    "FIND_EXIT": "A procurar a saída",
+
+    "EXIT_SEARCH": "A procurar a saída",
+
+    "VALIDATE_KEY": "A validar a chave",
+
+    "EXIT_AUTHORIZED": "Saída desbloqueada",
+
+    "EXITING": "A sair do labirinto",
+
+    "DONE": "Mecanismo concluído",
+
+    "FINISHED": "Missão concluída",
+
+    "PAUSED": "Em pausa",
+
+    "STOPPED": "Parado",
+
+    "BLOCKED": "Caminho bloqueado",
+
+    "ERROR": "Erro"
+}
+
+
+# ==========================
+# 机关任务顺序
+# ==========================
+
+PUZZLE_SEQUENCE = (
+
+    "QR13",
+
+    "BOX_right",
+
+    "QR16",
+
+    "QR14",
+
+    "QR17",
+
+    "BOX_left"
+)
 
 
 # ==========================
@@ -115,6 +268,8 @@ class GameUI:
 
         self.clock = pygame.time.Clock()
 
+        # 字体
+
         self.font = pygame.font.SysFont(
             "Arial",
             18
@@ -123,6 +278,11 @@ class GameUI:
         self.small_font = pygame.font.SysFont(
             "Arial",
             14
+        )
+
+        self.tiny_font = pygame.font.SysFont(
+            "Arial",
+            12
         )
 
         self.title_font = pygame.font.SysFont(
@@ -143,11 +303,89 @@ class GameUI:
             bold=True
         )
 
+        self.popup_font = pygame.font.SysFont(
+            "Arial",
+            23,
+            bold=True
+        )
+
         self.running = True
 
         self.paused = False
 
+        self.closed = False
+
+        # 弹窗状态
+
+        self.popup_title = None
+
+        self.popup_message = None
+
+        self.popup_color = QR_COLOR
+
+        self.popup_until = 0.0
+
+        # 最近一次二维码及游戏事件
+
+        self.last_qr = None
+
+        self.last_reward = None
+
+        self.last_state = None
+
+        self.last_key_status = False
+
+        self.last_exit_status = False
+
+        self.last_box_moved = False
+
+        self.last_finished = False
+
+        # 推箱子计时状态
+
+        self.push_started_at = None
+
+        self.push_duration = PUSH_DURATION
+
+        self.push_elapsed = 0.0
+
+        self.push_active = False
+
+        self.push_completed = False
+
+        self.push_success = False
+
+        # 当前任务信息
+
+        self.current_message = None
+
+        self.expected_qr = None
+
         print("Interface gráfica inicializada.")
+
+
+    # ==========================
+    # 获取状态名称
+    # ==========================
+
+    def get_state_name(self, state):
+
+        return STATE_NAMES.get(
+            state,
+            str(state)
+        )
+
+
+    # ==========================
+    # 获取方向名称
+    # ==========================
+
+    def get_direction_name(self, heading):
+
+        return DIRECTION_NAMES.get(
+            heading,
+            "--"
+        )
 
 
     # ==========================
@@ -176,6 +414,70 @@ class GameUI:
         self.screen.blit(
             surface,
             (x, y)
+        )
+
+
+    # ==========================
+    # 绘制右对齐文字
+    # ==========================
+
+    def draw_right_text(
+        self,
+        text,
+        right,
+        y,
+        color=WHITE,
+        font=None
+    ):
+
+        if font is None:
+
+            font = self.font
+
+        surface = font.render(
+            str(text),
+            True,
+            color
+        )
+
+        self.screen.blit(
+            surface,
+            (
+                right - surface.get_width(),
+                y
+            )
+        )
+
+
+    # ==========================
+    # 绘制居中文字
+    # ==========================
+
+    def draw_center_text(
+        self,
+        text,
+        center_x,
+        y,
+        color=WHITE,
+        font=None
+    ):
+
+        if font is None:
+
+            font = self.font
+
+        surface = font.render(
+            str(text),
+            True,
+            color
+        )
+
+        self.screen.blit(
+            surface,
+            (
+                center_x - surface.get_width() // 2,
+                y
+            )
         )
 
 
@@ -226,14 +528,31 @@ class GameUI:
 
             lines.append(current)
 
+        visible_lines = lines[:max_lines]
+
+        # 超出显示范围时添加省略号
+
+        if len(lines) > max_lines:
+
+            last = visible_lines[-1]
+
+            while (
+                last
+                and font.size(last + "...")[0] > max_width
+            ):
+
+                last = last[:-1]
+
+            visible_lines[-1] = last + "..."
+
         for index, line in enumerate(
-            lines[:max_lines]
+            visible_lines
         ):
 
             self.draw_text(
                 line,
                 x,
-                y + index * 21,
+                y + index * (font.get_linesize() + 2),
                 color,
                 font
             )
@@ -248,7 +567,9 @@ class GameUI:
         x,
         y,
         width,
-        height
+        height,
+        color=PANEL,
+        border_color=BORDER
     ):
 
         rect = pygame.Rect(
@@ -260,14 +581,14 @@ class GameUI:
 
         pygame.draw.rect(
             self.screen,
-            PANEL,
+            color,
             rect,
             border_radius=10
         )
 
         pygame.draw.rect(
             self.screen,
-            BORDER,
+            border_color,
             rect,
             width=1,
             border_radius=10
@@ -293,12 +614,445 @@ class GameUI:
         x, y = position
 
         return (
+
             MAP_X + x * CELL_SIZE
             + CELL_SIZE // 2,
 
             MAP_Y + y * CELL_SIZE
             + CELL_SIZE // 2
         )
+
+
+    def valid_position(self, position):
+
+        if position is None:
+
+            return False
+
+        if len(position) != 2:
+
+            return False
+
+        x, y = position
+
+        return (
+            0 <= x < COLS
+            and 0 <= y < ROWS
+        )
+
+
+    # ==========================
+    # 设置当前任务信息
+    # ==========================
+
+    def set_expected_qr(self, qr_id):
+
+        self.expected_qr = qr_id
+
+
+    def set_message(self, message):
+
+        self.current_message = message
+
+
+    # ==========================
+    # 显示非阻塞弹窗
+    # ==========================
+
+    def show_popup(
+        self,
+        title,
+        message,
+        duration=POPUP_DURATION,
+        color=QR_COLOR
+    ):
+
+        self.popup_title = str(title)
+
+        self.popup_message = str(message)
+
+        self.popup_color = color
+
+        self.popup_until = (
+            monotonic() + duration
+        )
+
+
+    def clear_popup(self):
+
+        self.popup_title = None
+
+        self.popup_message = None
+
+        self.popup_until = 0.0
+
+
+    # ==========================
+    # 显示二维码线索
+    # ==========================
+
+    def show_clue(self, qr_id):
+
+        clue = get_clue(qr_id)
+
+        if clue is None:
+
+            return
+
+        title = clue.get(
+            "title",
+            f"Código QR: {qr_id}"
+        )
+
+        message = clue.get(
+            "message",
+            "Nova pista encontrada."
+        )
+
+        self.current_message = message
+
+        self.expected_qr = clue.get(
+            "next_qr"
+        )
+
+        color = QR_COLOR
+
+        if qr_id in PUZZLE_SEQUENCE:
+
+            color = MECHANISM_COLOR
+
+        elif qr_id in ("QR15", "QR18"):
+
+            color = EXIT_COLOR
+
+        self.show_popup(
+            title,
+            message,
+            duration=POPUP_DURATION,
+            color=color
+        )
+
+
+    # ==========================
+    # 显示游戏事件
+    # ==========================
+
+    def show_event(
+        self,
+        event,
+        duration=POPUP_DURATION
+    ):
+
+        data = get_game_message(event)
+
+        color = QR_COLOR
+
+        if event in (
+
+            "KEY_OBTAINED",
+
+            "MECHANISM_ACTIVATED",
+
+            "EXIT_UNLOCKED",
+
+            "FINISHED"
+        ):
+
+            color = SUCCESS_COLOR
+
+        elif event in (
+
+            "PUSH_FAILED",
+
+            "BLOCKED",
+
+            "EXIT_LOCKED"
+        ):
+
+            color = ERROR_COLOR
+
+        elif event in (
+
+            "MECHANISM_FOUND",
+
+            "ALIGNING_BOX",
+
+            "PUSHING_BOX"
+        ):
+
+            color = MECHANISM_COLOR
+
+        elif event in (
+
+            "REPLANNING",
+
+            "FINDING_EXIT"
+        ):
+
+            color = ROBOT_COLOR
+
+        self.show_popup(
+            data.get("title", "Informação"),
+            data.get("message", ""),
+            duration,
+            color
+        )
+
+
+    # ==========================
+    # 推箱子计时开始
+    # ==========================
+
+    def start_push_timer(
+        self,
+        duration=PUSH_DURATION
+    ):
+
+        self.push_duration = max(
+            0.1,
+            float(duration)
+        )
+
+        self.push_started_at = monotonic()
+
+        self.push_elapsed = 0.0
+
+        self.push_active = True
+
+        self.push_completed = False
+
+        self.push_success = False
+
+        self.show_event(
+            "PUSHING_BOX"
+        )
+
+
+    # ==========================
+    # 更新实际推动时间
+    # ==========================
+
+    def update_push_timer(self, elapsed):
+
+        self.push_elapsed = max(
+            0.0,
+            min(
+                self.push_duration,
+                float(elapsed)
+            )
+        )
+
+
+    # ==========================
+    # 获取推动时间
+    # ==========================
+
+    def get_push_elapsed(self):
+
+        return self.push_elapsed
+
+
+    def get_push_remaining(self):
+
+        return max(
+            0.0,
+            self.push_duration
+            - self.get_push_elapsed()
+        )
+
+
+    def get_push_progress(self):
+
+        if self.push_duration <= 0:
+
+            return 0.0
+
+        return min(
+            100.0,
+            self.get_push_elapsed()
+            / self.push_duration * 100
+        )
+
+
+    # ==========================
+    # 停止推动计时
+    # ==========================
+
+    def stop_push_timer(self, success=False):
+
+        self.push_active = False
+
+        self.push_completed = True
+
+        self.push_success = bool(success)
+
+        if success:
+
+            self.push_elapsed = self.push_duration
+
+        else:
+
+            self.show_event(
+                "PUSH_FAILED"
+            )
+
+        self.push_started_at = None
+
+
+    # ==========================
+    # 自动同步游戏事件
+    # ==========================
+
+    def sync_game_events(
+        self,
+        fog_map,
+        state
+    ):
+
+        qr_id = getattr(
+            fog_map,
+            "last_qr",
+            None
+        )
+
+        # 新二维码
+
+        if qr_id not in (None, "START"):
+
+            if qr_id != self.last_qr:
+
+                self.last_qr = qr_id
+
+                self.show_clue(qr_id)
+
+        # 随机解锁区域
+
+        reward = getattr(
+            fog_map,
+            "last_reward",
+            None
+        )
+
+        if reward is not None:
+
+            if reward != self.last_reward:
+
+                self.last_reward = reward
+
+                if isinstance(reward, dict):
+
+                    name = reward.get(
+                        "name",
+                        reward.get(
+                            "region",
+                            str(reward)
+                        )
+                    )
+
+                else:
+
+                    name = str(reward)
+
+                self.show_popup(
+
+                    "Nova região desbloqueada",
+
+                    f"Região: {name}. "
+                    "O caminho será recalculado.",
+
+                    duration=4.0,
+
+                    color=TARGET_COLOR
+                )
+
+        # 箱子移动完成
+
+        box_moved = getattr(
+            fog_map,
+            "box_moved",
+            False
+        )
+
+        if box_moved and not self.last_box_moved:
+
+            self.show_event(
+                "MECHANISM_ACTIVATED"
+            )
+
+        self.last_box_moved = box_moved
+
+        # 获取虚拟钥匙
+
+        key_status = getattr(
+            fog_map,
+            "has_key",
+            False
+        )
+
+        if key_status and not self.last_key_status:
+
+            self.show_event(
+                "KEY_OBTAINED",
+                duration=6.0
+            )
+
+            self.expected_qr = "QR15"
+
+        self.last_key_status = key_status
+
+        # 出口解锁
+
+        exit_status = getattr(
+            fog_map,
+            "exit_authorized",
+            False
+        )
+
+        if exit_status and not self.last_exit_status:
+
+            self.show_event(
+                "EXIT_UNLOCKED",
+                duration=6.0
+            )
+
+            self.expected_qr = None
+
+        self.last_exit_status = exit_status
+
+        # 游戏完成
+
+        finished = getattr(
+            fog_map,
+            "finished",
+            False
+        )
+
+        if finished and not self.last_finished:
+
+            self.show_event(
+                "FINISHED",
+                duration=10.0
+            )
+
+        self.last_finished = finished
+
+        # 状态切换
+
+        if state != self.last_state:
+
+            if state == "REPLANNING":
+
+                self.show_event(
+                    "REPLANNING"
+                )
+
+            elif state == "BLOCKED":
+
+                self.show_event(
+                    "BLOCKED"
+                )
+
+            self.last_state = state
 
 
     # ==========================
@@ -308,51 +1062,95 @@ class GameUI:
     def draw_header(self, state):
 
         self.draw_text(
+
             "ESCAPE ROOM ROBÓTICO",
+
             25,
             20,
+
             WHITE,
+
             self.title_font
         )
 
         self.draw_text(
+
             "Exploração Autónoma | A* | Frontier",
+
             27,
             53,
+
             GRAY,
+
             self.small_font
         )
 
         color = SUCCESS_COLOR
 
         if state in (
+
             "ERROR",
+
             "BLOCKED",
+
             "STOPPED"
         ):
 
             color = ERROR_COLOR
 
         elif state in (
+
             "PAUSED",
+
             "SCANNING",
+
             "OBSERVE"
         ):
 
             color = QR_COLOR
 
+        elif state in (
+
+            "PUSH",
+
+            "PUSHING",
+
+            "ALIGN",
+
+            "MECHANISM"
+        ):
+
+            color = MECHANISM_COLOR
+
+        label = self.get_state_name(state)
+
+        text_width = self.section_font.size(
+            label
+        )[0]
+
         pygame.draw.circle(
+
             self.screen,
+
             color,
-            (1170, 35),
+
+            (
+                1400 - text_width - 15,
+                35
+            ),
+
             6
         )
 
-        self.draw_text(
-            state,
-            1185,
+        self.draw_right_text(
+
+            label,
+
+            1400,
             23,
+
             color,
+
             self.section_font
         )
 
@@ -364,29 +1162,43 @@ class GameUI:
     def draw_camera(self, frame):
 
         self.draw_panel(
+
             CAMERA_X,
+
             CAMERA_Y,
+
             CAMERA_WIDTH,
+
             CAMERA_HEIGHT
         )
 
         self.draw_text(
+
             "Câmara em tempo real",
+
             CAMERA_X + 15,
+
             CAMERA_Y + 12,
+
             WHITE,
+
             self.section_font
         )
 
         area_x = CAMERA_X + 12
+
         area_y = CAMERA_Y + 45
 
         area_width = CAMERA_WIDTH - 24
+
         area_height = CAMERA_HEIGHT - 57
 
         pygame.draw.rect(
+
             self.screen,
+
             BLACK,
+
             (
                 area_x,
                 area_y,
@@ -395,62 +1207,121 @@ class GameUI:
             )
         )
 
-        if frame is None:
+        if frame is None or getattr(
+            frame,
+            "size",
+            0
+        ) == 0:
 
-            self.draw_text(
+            self.draw_center_text(
+
                 "Sem imagem da câmara",
-                area_x + 220,
-                area_y + 190,
+
+                area_x + area_width // 2,
+
+                area_y + area_height // 2,
+
                 GRAY
             )
 
             return
 
-        # OpenCV 使用 BGR
-        # Pygame 使用 RGB
+        try:
 
-        rgb = cv2.cvtColor(
-            frame,
-            cv2.COLOR_BGR2RGB
-        )
+            # 转换图像颜色格式
 
-        height, width = rgb.shape[:2]
+            if frame.ndim == 2:
 
-        scale = min(
-            area_width / width,
-            area_height / height
-        )
+                rgb = cv2.cvtColor(
+                    frame,
+                    cv2.COLOR_GRAY2RGB
+                )
 
-        new_width = int(width * scale)
+            elif frame.shape[2] == 4:
 
-        new_height = int(height * scale)
+                rgb = cv2.cvtColor(
+                    frame,
+                    cv2.COLOR_BGRA2RGB
+                )
 
-        rgb = cv2.resize(
-            rgb,
-            (
-                new_width,
-                new_height
+            else:
+
+                rgb = cv2.cvtColor(
+                    frame,
+                    cv2.COLOR_BGR2RGB
+                )
+
+            height, width = rgb.shape[:2]
+
+            scale = min(
+
+                area_width / width,
+
+                area_height / height
             )
-        )
 
-        surface = pygame.surfarray.make_surface(
-            rgb.swapaxes(0, 1)
-        )
+            new_width = max(
+                1,
+                int(width * scale)
+            )
 
-        image_x = (
-            area_x
-            + (area_width - new_width) // 2
-        )
+            new_height = max(
+                1,
+                int(height * scale)
+            )
 
-        image_y = (
-            area_y
-            + (area_height - new_height) // 2
-        )
+            rgb = cv2.resize(
 
-        self.screen.blit(
-            surface,
-            (image_x, image_y)
-        )
+                rgb,
+
+                (
+                    new_width,
+                    new_height
+                )
+            )
+
+            surface = pygame.surfarray.make_surface(
+                rgb.swapaxes(0, 1)
+            )
+
+            image_x = (
+
+                area_x
+
+                + (area_width - new_width) // 2
+            )
+
+            image_y = (
+
+                area_y
+
+                + (area_height - new_height) // 2
+            )
+
+            self.screen.blit(
+
+                surface,
+
+                (image_x, image_y)
+            )
+
+        except (
+            cv2.error,
+            ValueError,
+            TypeError,
+            IndexError
+        ):
+
+            self.draw_center_text(
+
+                "Imagem indisponível",
+
+                area_x + area_width // 2,
+
+                area_y + area_height // 2,
+
+                ERROR_COLOR
+            )
 
 
     # ==========================
@@ -472,14 +1343,29 @@ class GameUI:
         )
 
         self.draw_text(
+
             "Mapa de exploração",
+
             830,
             85,
+
             WHITE,
+
             self.section_font
         )
 
-        # 绘制所有格子
+        colors = {
+
+            UNKNOWN: UNKNOWN_COLOR,
+
+            WALL: WALL_COLOR,
+
+            REVEALED: REVEALED_COLOR,
+
+            EXPLORED: EXPLORED_COLOR
+        }
+
+        # 绘制地图格子
 
         for y in range(ROWS):
 
@@ -487,76 +1373,95 @@ class GameUI:
 
                 value = fog_map.get_cell(x, y)
 
-                if value == UNKNOWN:
+                color = colors.get(
+                    value,
+                    UNKNOWN_COLOR
+                )
 
-                    color = UNKNOWN_COLOR
+                # 未解锁出口显示红色
 
-                elif value == WALL:
+                if (
 
-                    color = WALL_COLOR
+                    value != UNKNOWN
 
-                elif value == REVEALED:
+                    and fog_map.is_exit_locked(x, y)
+                ):
 
-                    color = REVEALED_COLOR
-
-                elif value == EXPLORED:
-
-                    color = EXPLORED_COLOR
-
-                else:
-
-                    color = UNKNOWN_COLOR
-
-                if value != UNKNOWN and fog_map.is_exit_locked(x, y):
                     color = ERROR_COLOR
 
                 rect = self.cell_rect(x, y)
 
                 pygame.draw.rect(
+
                     self.screen,
+
                     color,
+
                     rect
                 )
 
                 pygame.draw.rect(
+
                     self.screen,
+
                     GRID_COLOR,
+
                     rect,
+
                     width=1
                 )
 
-        # 绘制已经经过的路线
+        # 绘制已确认路线
 
-        self.draw_visited_path(fog_map)
+        self.draw_visited_path(
+            fog_map
+        )
 
-        # 绘制 A* 规划路线
+        # 绘制估计路线
 
-        self.draw_planned_path(fog_map)
+        self.draw_estimated_path(
+            fog_map
+        )
 
-        # 绘制入口和出口
+        # 绘制规划路线
 
-        self.draw_special_positions(fog_map)
+        self.draw_planned_path(
+            fog_map
+        )
+
+        # 绘制入口出口
+
+        self.draw_special_positions(
+            fog_map
+        )
 
         # 绘制二维码
 
-        self.draw_qrs(fog_map)
+        self.draw_qrs(
+            fog_map
+        )
 
-        # 绘制动态障碍物
+        # 绘制动态障碍物及箱子
 
-        self.draw_obstacles(fog_map)
+        self.draw_obstacles(
+            fog_map
+        )
 
-        # 绘制当前目标
+        # 绘制目标
 
-        self.draw_target(fog_map)
+        self.draw_target(
+            fog_map
+        )
 
-        # 绘制 Frontier
+        # 绘制探索边界
 
         if exploration is not None:
 
-            self.draw_frontier(exploration)
+            self.draw_frontier(
+                exploration
+            )
 
         # 最后绘制机器人
-        # 防止机器人被其他元素覆盖
 
         self.draw_robot(
             fog_map,
@@ -577,11 +1482,16 @@ class GameUI:
             if x % 2 == 0:
 
                 self.draw_text(
+
                     x,
+
                     MAP_X + x * CELL_SIZE + 2,
+
                     MAP_Y - 15,
+
                     GRAY,
-                    self.small_font
+
+                    self.tiny_font
                 )
 
         for y in range(ROWS):
@@ -589,54 +1499,116 @@ class GameUI:
             if y % 2 == 0:
 
                 self.draw_text(
+
                     y,
+
                     MAP_X - 23,
+
                     MAP_Y + y * CELL_SIZE,
+
                     GRAY,
-                    self.small_font
+
+                    self.tiny_font
                 )
 
 
     # ==========================
-    # 绘制已经经过的路线
+    # 绘制已确认路线
     # ==========================
 
     def draw_visited_path(self, fog_map):
 
-        path = fog_map.visited_path
+        path = fog_map.visited_path or []
 
         for position in path:
 
+            if not self.valid_position(position):
+
+                continue
+
             pygame.draw.circle(
+
                 self.screen,
+
                 VISITED_COLOR,
+
                 self.cell_center(position),
+
                 3
             )
-
-        # 只连接相邻坐标
-        # 避免二维码校正产生虚假的直线轨迹
 
         for first, second in zip(
             path,
             path[1:]
         ):
 
+            if not self.valid_position(first):
+
+                continue
+
+            if not self.valid_position(second):
+
+                continue
+
             distance = (
+
                 abs(first[0] - second[0])
+
                 + abs(first[1] - second[1])
             )
+
+            # 只连接相邻坐标
 
             if distance != 1:
 
                 continue
 
             pygame.draw.line(
+
                 self.screen,
+
                 VISITED_COLOR,
+
                 self.cell_center(first),
+
                 self.cell_center(second),
+
                 2
+            )
+
+
+    # ==========================
+    # 绘制估计路线
+    # ==========================
+
+    def draw_estimated_path(self, fog_map):
+
+        path = getattr(
+            fog_map,
+            "estimated_path",
+            []
+        ) or []
+
+        # 使用空心圆表示估计位置
+        # 避免与已确认路线混淆
+
+        for position in path:
+
+            if not self.valid_position(position):
+
+                continue
+
+            pygame.draw.circle(
+
+                self.screen,
+
+                ESTIMATED_COLOR,
+
+                self.cell_center(position),
+
+                3,
+
+                width=1
             )
 
 
@@ -646,34 +1618,71 @@ class GameUI:
 
     def draw_planned_path(self, fog_map):
 
-        path = fog_map.planned_path
+        path = fog_map.planned_path or []
 
-        if not path:
+        color = PATH_COLOR
 
-            return
+        # 获得钥匙后使用绿色规划路线
 
-        points = [
-            self.cell_center(position)
+        if getattr(
+            fog_map,
+            "has_key",
+            False
+        ):
 
-            for position in path
-        ]
+            color = EXIT_COLOR
 
-        if len(points) >= 2:
+        for first, second in zip(
+            path,
+            path[1:]
+        ):
 
-            pygame.draw.lines(
+            if not self.valid_position(first):
+
+                continue
+
+            if not self.valid_position(second):
+
+                continue
+
+            distance = (
+
+                abs(first[0] - second[0])
+
+                + abs(first[1] - second[1])
+            )
+
+            if distance != 1:
+
+                continue
+
+            pygame.draw.line(
+
                 self.screen,
-                PATH_COLOR,
-                False,
-                points,
+
+                color,
+
+                self.cell_center(first),
+
+                self.cell_center(second),
+
                 3
             )
 
-        for point in points:
+        for position in path:
+
+            if not self.valid_position(position):
+
+                continue
 
             pygame.draw.circle(
+
                 self.screen,
-                PATH_COLOR,
-                point,
+
+                color,
+
+                self.cell_center(position),
+
                 3
             )
 
@@ -685,22 +1694,36 @@ class GameUI:
     def draw_special_positions(self, fog_map):
 
         pygame.draw.rect(
+
             self.screen,
+
             START_COLOR,
+
             self.cell_rect(*START)
         )
 
-        # 出口只有在已经解锁
-        # 或识别 QR15 后才显示
-
         if (
+
             not fog_map.is_unknown(*EXIT)
+
             or fog_map.is_qr_scanned("QR15")
         ):
 
+            color = (
+
+                ERROR_COLOR
+
+                if fog_map.is_exit_locked(*EXIT)
+
+                else EXIT_COLOR
+            )
+
             pygame.draw.rect(
+
                 self.screen,
-                ERROR_COLOR if fog_map.is_exit_locked(*EXIT) else EXIT_COLOR,
+
+                color,
+
                 self.cell_rect(*EXIT)
             )
 
@@ -723,51 +1746,62 @@ class GameUI:
                 qr_id
             )
 
-            # 未解锁区域的二维码不显示
+            # 未解锁的二维码不显示
 
             if (
+
                 fog_map.is_unknown(x, y)
+
                 and not scanned
             ):
 
                 continue
 
-            color = (
-                QR_SCANNED_COLOR
-                if scanned
-                else QR_COLOR
-            )
+            color = QR_COLOR
+
+            if scanned:
+
+                color = QR_SCANNED_COLOR
+
+            elif qr_id in PUZZLE_SEQUENCE:
+
+                color = MECHANISM_COLOR
+
+            elif qr_id in ("QR15", "QR18"):
+
+                color = EXIT_COLOR
 
             center = self.cell_center(
                 position
             )
 
             pygame.draw.circle(
+
                 self.screen,
+
                 color,
+
                 center,
+
                 5
             )
-
-            # 显示二维码编号
 
             number = qr_id.replace(
                 "QR",
                 ""
             )
 
-            surface = self.small_font.render(
-                number,
-                True,
-                WHITE
-            )
+            self.draw_text(
 
-            self.screen.blit(
-                surface,
-                (
-                    center[0] + 5,
-                    center[1] - 13
-                )
+                number,
+
+                center[0] + 5,
+
+                center[1] - 13,
+
+                WHITE,
+
+                self.tiny_font
             )
 
 
@@ -781,28 +1815,105 @@ class GameUI:
             fog_map.get_dynamic_obstacles()
         )
 
-        for x, y in obstacles:
-
-            rect = self.cell_rect(x, y)
-
-            pygame.draw.rect(
-                self.screen,
-                BOX_COLOR,
-                rect.inflate(-3, -3),
-                border_radius=2
+        box_cells = set(
+            getattr(
+                fog_map,
+                "box_cells",
+                set()
             )
+        )
 
-        # 箱子使用额外边框标记
+        estimated = getattr(
+            fog_map,
+            "box_position_estimated",
+            False
+        )
+
+        for position in obstacles:
+
+            if not self.valid_position(position):
+
+                continue
+
+            rect = self.cell_rect(
+                *position
+            ).inflate(-3, -3)
+
+            if position in box_cells:
+
+                if estimated:
+
+                    # 估计箱子位置使用空心边框
+
+                    pygame.draw.rect(
+
+                        self.screen,
+
+                        BOX_COLOR,
+
+                        rect,
+
+                        width=2,
+
+                        border_radius=2
+                    )
+
+                else:
+
+                    pygame.draw.rect(
+
+                        self.screen,
+
+                        BOX_COLOR,
+
+                        rect,
+
+                        border_radius=2
+                    )
+
+            else:
+
+                pygame.draw.rect(
+
+                    self.screen,
+
+                    ERROR_COLOR,
+
+                    rect,
+
+                    border_radius=2
+                )
+
+        # 标记箱子的中心位置
 
         box = fog_map.get_box_position()
 
-        if box is not None:
+        if self.valid_position(box):
 
             pygame.draw.rect(
+
                 self.screen,
-                WHITE,
+
+                WARNING_COLOR if estimated else WHITE,
+
                 self.cell_rect(*box),
+
                 width=2
+            )
+
+            center = self.cell_center(box)
+
+            self.draw_center_text(
+
+                "C?" if estimated else "C",
+
+                center[0],
+
+                center[1] - 7,
+
+                WHITE,
+
+                self.tiny_font
             )
 
 
@@ -814,14 +1925,18 @@ class GameUI:
 
         target = fog_map.current_target
 
-        if target is None:
+        if not self.valid_position(target):
 
             return
 
         pygame.draw.rect(
+
             self.screen,
+
             TARGET_COLOR,
+
             self.cell_rect(*target),
+
             width=3
         )
 
@@ -836,16 +1951,21 @@ class GameUI:
             exploration.get_current_frontier()
         )
 
-        if frontier is None:
+        if not self.valid_position(frontier):
 
             return
 
         pygame.draw.circle(
+
             self.screen,
+
             FRONTIER_COLOR,
+
             self.cell_center(frontier),
+
             CELL_SIZE // 2,
-            width=3
+
+            width=2
         )
 
 
@@ -859,53 +1979,107 @@ class GameUI:
         heading=None
     ):
 
-        center = self.cell_center(
-            fog_map.robot_position
-        )
+        position = fog_map.robot_position
 
-        pygame.draw.circle(
-            self.screen,
-            ROBOT_COLOR,
-            center,
-            7
-        )
-
-        pygame.draw.circle(
-            self.screen,
-            WHITE,
-            center,
-            7,
-            width=1
-        )
-
-        directions = {
-            "NORTH": (0, -1),
-            "EAST": (1, 0),
-            "SOUTH": (0, 1),
-            "WEST": (-1, 0),
-
-            0: (0, -1),
-            1: (1, 0),
-            2: (0, 1),
-            3: (-1, 0)
-        }
-
-        if heading not in directions:
+        if not self.valid_position(position):
 
             return
 
-        dx, dy = directions[heading]
+        center = self.cell_center(
+            position
+        )
+
+        if heading is None:
+
+            heading = getattr(
+                fog_map,
+                "heading",
+                None
+            )
+
+        confirmed = getattr(
+            fog_map,
+            "position_valid",
+            False
+        )
+
+        if confirmed:
+
+            pygame.draw.circle(
+
+                self.screen,
+
+                ROBOT_COLOR,
+
+                center,
+
+                7
+            )
+
+            pygame.draw.circle(
+
+                self.screen,
+
+                WHITE,
+
+                center,
+
+                7,
+
+                width=1
+            )
+
+        else:
+
+            # 空心机器人表示估计位置
+
+            pygame.draw.circle(
+
+                self.screen,
+
+                WARNING_COLOR,
+
+                center,
+
+                7,
+
+                width=2
+            )
+
+            pygame.draw.circle(
+
+                self.screen,
+
+                WARNING_COLOR,
+
+                center,
+
+                2
+            )
+
+        if heading not in DIRECTION_VECTORS:
+
+            return
+
+        dx, dy = DIRECTION_VECTORS[heading]
 
         end = (
+
             center[0] + dx * 12,
+
             center[1] + dy * 12
         )
 
         pygame.draw.line(
+
             self.screen,
-            WHITE,
+
+            WHITE if confirmed else WARNING_COLOR,
+
             center,
+
             end,
+
             3
         )
 
@@ -926,7 +2100,7 @@ class GameUI:
 
             ("Explorado", EXPLORED_COLOR),
 
-            ("Robô", ROBOT_COLOR),
+            ("Robô localizado", ROBOT_COLOR),
 
             ("Código QR", QR_COLOR),
 
@@ -941,11 +2115,19 @@ class GameUI:
             ("Entrada", START_COLOR),
 
             ("Saída", EXIT_COLOR),
-            ("Saída bloqueada", ERROR_COLOR)
+
+            ("Saída bloqueada", ERROR_COLOR),
+
+            ("Posição estimada", WARNING_COLOR),
+
+            ("Rota estimada", ESTIMATED_COLOR),
+
+            ("Mecanismo", MECHANISM_COLOR)
         ]
 
         start_x = 830
-        start_y = 597
+
+        start_y = 578
 
         column_width = 145
 
@@ -954,64 +2136,34 @@ class GameUI:
         ):
 
             column = index % 4
+
             row = index // 4
 
             x = start_x + column * column_width
 
-            y = start_y + row * 15
+            y = start_y + row * 16
 
             pygame.draw.rect(
+
                 self.screen,
+
                 color,
+
                 (x, y, 10, 10)
             )
 
             self.draw_text(
+
                 label,
+
                 x + 15,
-                y - 3,
+
+                y - 2,
+
                 GRAY,
-                self.small_font
+
+                self.tiny_font
             )
-
-
-    # ==========================
-    # 绘制数据卡片
-    # ==========================
-
-    def draw_stat_card(
-        self,
-        x,
-        y,
-        width,
-        height,
-        label,
-        value,
-        color=WHITE
-    ):
-
-        self.draw_panel(
-            x,
-            y,
-            width,
-            height
-        )
-
-        self.draw_text(
-            label,
-            x + 14,
-            y + 10,
-            GRAY,
-            self.small_font
-        )
-
-        self.draw_text(
-            value,
-            x + 14,
-            y + 33,
-            color,
-            self.value_font
-        )
 
 
     # ==========================
@@ -1034,14 +2186,18 @@ class GameUI:
         )
 
         pygame.draw.rect(
+
             self.screen,
+
             UNKNOWN_COLOR,
+
             (
                 x,
                 y,
                 width,
                 height
             ),
+
             border_radius=5
         )
 
@@ -1052,14 +2208,18 @@ class GameUI:
         if filled > 0:
 
             pygame.draw.rect(
+
                 self.screen,
+
                 color,
+
                 (
                     x,
                     y,
                     filled,
                     height
                 ),
+
                 border_radius=5
             )
 
@@ -1071,6 +2231,7 @@ class GameUI:
     def draw_progress(self, fog_map):
 
         self.draw_panel(
+
             25,
             610,
             760,
@@ -1082,32 +2243,42 @@ class GameUI:
         known = fog_map.get_known_progress()
 
         self.draw_text(
+
             f"Exploração: {explored:.1f}%",
+
             40,
             620
         )
 
         self.draw_progress_bar(
+
             40,
             646,
             730,
             10,
+
             explored,
+
             ROBOT_COLOR
         )
 
         self.draw_text(
+
             f"Mapa conhecido: {known:.1f}%",
+
             40,
             665
         )
 
         self.draw_progress_bar(
+
             40,
             690,
             730,
             10,
+
             known,
+
             TARGET_COLOR
         )
 
@@ -1124,6 +2295,7 @@ class GameUI:
     ):
 
         self.draw_panel(
+
             810,
             665,
             605,
@@ -1131,10 +2303,14 @@ class GameUI:
         )
 
         self.draw_text(
+
             "Navegação",
+
             830,
             675,
+
             WHITE,
+
             self.section_font
         )
 
@@ -1154,48 +2330,141 @@ class GameUI:
                 exploration.get_current_frontier()
             )
 
+        if heading is None:
+
+            heading = getattr(
+                fog_map,
+                "heading",
+                None
+            )
+
+        confirmed = getattr(
+            fog_map,
+            "position_valid",
+            False
+        )
+
+        position_label = (
+
+            "Posição confirmada"
+
+            if confirmed
+
+            else "Posição estimada"
+        )
+
         self.draw_text(
-            f"Posição estimada: {position}",
+
+            f"{position_label}: {position}",
+
             830,
-            710
+            708,
+
+            WHITE if confirmed else WARNING_COLOR,
+
+            self.small_font
         )
 
         self.draw_text(
-            f"Direção: {heading or '--'}",
+
+            f"Direção: {self.get_direction_name(heading)}",
+
             1110,
-            710
+            708,
+
+            WHITE,
+
+            self.small_font
         )
 
         self.draw_text(
+
             f"Algoritmo: {mode}",
+
             830,
-            740,
-            ROBOT_COLOR
+            731,
+
+            ROBOT_COLOR,
+
+            self.small_font
         )
 
         self.draw_text(
+
             f"Objetivo: {target or '--'}",
+
             1110,
-            740,
-            TARGET_COLOR
+            731,
+
+            TARGET_COLOR,
+
+            self.small_font
         )
 
         self.draw_text(
+
             f"Fronteira: {frontier or '--'}",
+
             830,
-            770,
-            FRONTIER_COLOR
+            754,
+
+            FRONTIER_COLOR,
+
+            self.small_font
         )
 
         path_length = max(
+
             0,
-            len(fog_map.planned_path) - 1
+
+            len(fog_map.planned_path or []) - 1
         )
 
         self.draw_text(
+
             f"Caminho: {path_length} passos",
+
             1110,
-            770
+            754,
+
+            WHITE,
+
+            self.small_font
+        )
+
+        # 当前任务阶段
+
+        phase = getattr(
+
+            fog_map,
+
+            "mission_phase",
+
+            "EXPLORATION"
+        )
+
+        self.draw_text(
+
+            f"Fase: {self.get_state_name(phase)}",
+
+            830,
+            777,
+
+            MECHANISM_COLOR,
+
+            self.small_font
+        )
+
+        self.draw_text(
+
+            f"Próximo QR: {self.expected_qr or '--'}",
+
+            1110,
+            777,
+
+            QR_COLOR,
+
+            self.small_font
         )
 
 
@@ -1206,6 +2475,7 @@ class GameUI:
     def draw_clue(self, fog_map):
 
         self.draw_panel(
+
             25,
             730,
             760,
@@ -1213,26 +2483,34 @@ class GameUI:
         )
 
         self.draw_text(
+
             "Última pista",
+
             40,
             740,
+
             QR_COLOR,
+
             self.section_font
         )
 
         clues = fog_map.get_clues()
 
-        if not clues:
+        message = "Nenhuma pista encontrada."
 
-            message = (
-                "Nenhuma pista encontrada."
-            )
+        latest_id = getattr(
+            fog_map,
+            "last_qr",
+            None
+        )
 
-        else:
+        if isinstance(clues, dict) and clues:
 
-            latest_id = next(
-                reversed(clues)
-            )
+            if latest_id not in clues:
+
+                latest_id = next(
+                    reversed(clues)
+                )
 
             clue = clues[latest_id]
 
@@ -1251,18 +2529,66 @@ class GameUI:
                 f"{latest_id}: {message}"
             )
 
+        if self.current_message:
+
+            message = self.current_message
+
         self.draw_wrapped_text(
+
             message,
+
             40,
             775,
             720,
+
             WHITE,
+
             max_lines=3
         )
 
 
     # ==========================
-    # 绘制谜题和钥匙状态
+    # 获取机关任务进度
+    # ==========================
+
+    def get_puzzle_progress(self, fog_map):
+
+        completed = 0
+
+        history = list(
+            getattr(
+                fog_map,
+                "qr_history",
+                []
+            )
+        )
+
+        # 按顺序计算机关进度
+        # 不能仅根据扫描集合判断
+
+        for item in history:
+
+            if completed >= len(PUZZLE_SEQUENCE):
+
+                break
+
+            if isinstance(item, dict):
+
+                qr_id = item.get("id")
+
+            else:
+
+                qr_id = item
+
+            if qr_id == PUZZLE_SEQUENCE[completed]:
+
+                completed += 1
+
+        return completed
+
+
+    # ==========================
+    # 绘制机关及钥匙状态
     # ==========================
 
     def draw_puzzle(
@@ -1278,39 +2604,32 @@ class GameUI:
 
             puzzle_state = puzzle.get_state()
 
-        states = {
-
-            "IDLE": "Por descobrir",
-
-            "BYPASS": "A contornar",
-
-            "SEEK_LEFT": "A procurar",
-
-            "ALIGN": "A alinhar",
-
-            "CHECK_PUSH": "A verificar",
-
-            "PUSH": "A empurrar",
-
-            "VERIFY": "A confirmar",
-
-            "FIND_KEY": "À procura da chave",
-
-            "DONE": "Resolvido",
-
-            "ERROR": "Erro"
-        }
-
-        label = states.get(
-            puzzle_state,
+        label = self.get_state_name(
             puzzle_state
         )
 
-        key_obtained = (
-            has_key or fog_map.has_key
+        # 以地图中的钥匙状态为准
+
+        key_obtained = getattr(
+
+            fog_map,
+
+            "has_key",
+
+            has_key
+        )
+
+        exit_authorized = getattr(
+
+            fog_map,
+
+            "exit_authorized",
+
+            False
         )
 
         self.draw_panel(
+
             810,
             820,
             605,
@@ -1318,10 +2637,31 @@ class GameUI:
         )
 
         self.draw_text(
+
             f"Puzzle: {label}",
+
             825,
-            835,
-            BOX_COLOR
+            827,
+
+            MECHANISM_COLOR,
+
+            self.small_font
+        )
+
+        completed = self.get_puzzle_progress(
+            fog_map
+        )
+
+        self.draw_text(
+
+            f"Pistas: {completed}/{len(PUZZLE_SEQUENCE)}",
+
+            825,
+            848,
+
+            GRAY,
+
+            self.tiny_font
         )
 
         if key_obtained:
@@ -1336,11 +2676,391 @@ class GameUI:
 
             key_color = GRAY
 
-        self.draw_text(
+        self.draw_right_text(
+
             key_text,
-            1200,
-            835,
+
+            1400,
+            827,
+
+            key_color,
+
+            self.small_font
+        )
+
+        exit_text = (
+
+            "Saída: Desbloqueada"
+
+            if exit_authorized
+
+            else "Saída: Bloqueada"
+        )
+
+        self.draw_right_text(
+
+            exit_text,
+
+            1400,
+            848,
+
+            SUCCESS_COLOR
+            if exit_authorized
+            else ERROR_COLOR,
+
+            self.tiny_font
+        )
+
+        # 显示钥匙图标
+
+        self.draw_key_icon(
+
+            1145,
+            844,
+
             key_color
+        )
+
+
+    # ==========================
+    # 绘制钥匙图标
+    # ==========================
+
+    def draw_key_icon(
+        self,
+        x,
+        y,
+        color
+    ):
+
+        pygame.draw.circle(
+
+            self.screen,
+
+            color,
+
+            (x, y),
+
+            6,
+
+            width=2
+        )
+
+        pygame.draw.line(
+
+            self.screen,
+
+            color,
+
+            (x + 6, y),
+
+            (x + 22, y),
+
+            3
+        )
+
+        pygame.draw.line(
+
+            self.screen,
+
+            color,
+
+            (x + 17, y),
+
+            (x + 17, y + 6),
+
+            3
+        )
+
+        pygame.draw.line(
+
+            self.screen,
+
+            color,
+
+            (x + 22, y),
+
+            (x + 22, y + 5),
+
+            3
+        )
+
+
+    # ==========================
+    # 绘制推箱子倒计时
+    # ==========================
+
+    def draw_push_timer(self):
+
+        if not self.push_active:
+
+            return
+
+        x = CAMERA_X + 25
+
+        y = CAMERA_Y + CAMERA_HEIGHT - 130
+
+        width = CAMERA_WIDTH - 50
+
+        height = 105
+
+        self.draw_panel(
+
+            x,
+            y,
+            width,
+            height,
+
+            color=(20, 25, 38),
+
+            border_color=MECHANISM_COLOR
+        )
+
+        self.draw_text(
+
+            "A empurrar a caixa",
+
+            x + 18,
+            y + 12,
+
+            MECHANISM_COLOR,
+
+            self.section_font
+        )
+
+        remaining = ceil(
+            self.get_push_remaining()
+        )
+
+        self.draw_right_text(
+
+            f"{remaining:02d}s",
+
+            x + width - 18,
+
+            y + 8,
+
+            WHITE,
+
+            self.value_font
+        )
+
+        progress = self.get_push_progress()
+
+        self.draw_progress_bar(
+
+            x + 18,
+
+            y + 50,
+
+            width - 36,
+
+            13,
+
+            progress,
+
+            MECHANISM_COLOR
+        )
+
+        self.draw_text(
+
+            "A deslocar a caixa para o mecanismo.",
+
+            x + 18,
+
+            y + 76,
+
+            GRAY,
+
+            self.small_font
+        )
+
+        self.draw_right_text(
+
+            f"{progress:.0f}%",
+
+            x + width - 18,
+
+            y + 76,
+
+            MECHANISM_COLOR,
+
+            self.small_font
+        )
+
+
+    # ==========================
+    # 绘制线索弹窗
+    # ==========================
+
+    def draw_popup(self):
+
+        if self.popup_title is None:
+
+            return
+
+        remaining = (
+            self.popup_until - monotonic()
+        )
+
+        if remaining <= 0:
+
+            self.clear_popup()
+
+            return
+
+        # 弹窗位于摄像头上方
+        # 不遮挡右侧地图
+
+        width = CAMERA_WIDTH - 50
+
+        height = 145
+
+        x = CAMERA_X + 25
+
+        y = CAMERA_Y + 65
+
+        self.draw_panel(
+
+            x,
+            y,
+            width,
+            height,
+
+            color=(24, 32, 48),
+
+            border_color=self.popup_color
+        )
+
+        pygame.draw.rect(
+
+            self.screen,
+
+            self.popup_color,
+
+            (
+                x,
+                y + 10,
+                5,
+                height - 20
+            ),
+
+            border_radius=2
+        )
+
+        self.draw_text(
+
+            self.popup_title,
+
+            x + 22,
+
+            y + 14,
+
+            self.popup_color,
+
+            self.popup_font
+        )
+
+        self.draw_wrapped_text(
+
+            self.popup_message,
+
+            x + 22,
+
+            y + 52,
+
+            width - 44,
+
+            WHITE,
+
+            self.font,
+
+            max_lines=3
+        )
+
+        self.draw_right_text(
+
+            f"{ceil(remaining)}s",
+
+            x + width - 15,
+
+            y + height - 23,
+
+            GRAY,
+
+            self.tiny_font
+        )
+
+
+    # ==========================
+    # 绘制游戏完成提示
+    # ==========================
+
+    def draw_finished(self, fog_map):
+
+        if not getattr(
+            fog_map,
+            "finished",
+            False
+        ):
+
+            return
+
+        x = CAMERA_X + 100
+
+        y = CAMERA_Y + 180
+
+        width = CAMERA_WIDTH - 200
+
+        height = 160
+
+        self.draw_panel(
+
+            x,
+            y,
+            width,
+            height,
+
+            color=(20, 45, 37),
+
+            border_color=SUCCESS_COLOR
+        )
+
+        self.draw_center_text(
+
+            "MISSÃO CONCLUÍDA",
+
+            x + width // 2,
+
+            y + 25,
+
+            SUCCESS_COLOR,
+
+            self.title_font
+        )
+
+        self.draw_center_text(
+
+            "Chave obtida. Saída desbloqueada.",
+
+            x + width // 2,
+
+            y + 75,
+
+            WHITE
+        )
+
+        self.draw_center_text(
+
+            "ESC para terminar.",
+
+            x + width // 2,
+
+            y + 115,
+
+            GRAY,
+
+            self.small_font
         )
 
 
@@ -1351,10 +3071,26 @@ class GameUI:
     def draw_footer(self):
 
         self.draw_text(
+
             "ESC: Sair   |   ESPAÇO: Pausa / Continuar",
+
             25,
             875,
+
             GRAY,
+
+            self.small_font
+        )
+
+        self.draw_right_text(
+
+            "Thymio Wireless | Navegação Autónoma",
+
+            1410,
+            875,
+
+            GRAY,
+
             self.small_font
         )
 
@@ -1367,50 +3103,113 @@ class GameUI:
         self,
         frame,
         fog_map,
-        state="A explorar",
+        state="EXPLORING",
         has_key=False,
         exploration=None,
         puzzle=None,
-        heading=None
+        heading=None,
+        push_elapsed=None,
+        expected_qr=None
     ):
 
-        self.screen.fill(BACKGROUND)
+        if self.closed:
+
+            return
+
+        # 更新实际推动时间
+
+        if push_elapsed is not None:
+
+            self.update_push_timer(
+                push_elapsed
+            )
+
+        # 更新下一个目标二维码
+
+        if expected_qr is not None:
+
+            self.set_expected_qr(
+                expected_qr
+            )
+
+        # 同步地图中的任务事件
+
+        self.sync_game_events(
+            fog_map,
+            state
+        )
+
+        self.screen.fill(
+            BACKGROUND
+        )
+
+        display_state = state
 
         if self.paused:
 
-            state = "PAUSED"
+            display_state = "PAUSED"
 
-        self.draw_header(state)
+        self.draw_header(
+            display_state
+        )
 
-        self.draw_camera(frame)
+        self.draw_camera(
+            frame
+        )
 
         self.draw_map(
+
             fog_map,
+
             exploration,
+
             heading
         )
 
         self.draw_legend()
 
-        self.draw_progress(fog_map)
+        self.draw_progress(
+            fog_map
+        )
 
-        self.draw_clue(fog_map)
+        self.draw_clue(
+            fog_map
+        )
 
         self.draw_navigation(
+
             fog_map,
+
             exploration,
+
             heading
         )
 
         self.draw_puzzle(
+
             fog_map,
+
             has_key,
+
             puzzle
         )
 
         self.draw_footer()
 
+        # 弹窗及倒计时最后绘制
+
+        self.draw_push_timer()
+
+        self.draw_popup()
+
+        self.draw_finished(
+            fog_map
+        )
+
         pygame.display.flip()
+
+        # 限制界面刷新频率
+        # 机器人控制循环仍由主程序负责
 
         self.clock.tick(FPS)
 
@@ -1420,6 +3219,10 @@ class GameUI:
     # ==========================
 
     def handle_events(self):
+
+        if self.closed:
+
+            return False
 
         for event in pygame.event.get():
 
@@ -1458,7 +3261,7 @@ class GameUI:
 
 
     # ==========================
-    # 判断是否退出
+    # 判断是否退出或取消运动
     # ==========================
 
     def is_cancelled(self):
@@ -1466,9 +3269,64 @@ class GameUI:
         self.handle_events()
 
         return (
+
             not self.running
+
             or self.paused
         )
+
+
+    # ==========================
+    # 获取界面运行状态
+    # ==========================
+
+    def is_running(self):
+
+        return (
+
+            self.running
+
+            and not self.closed
+        )
+
+
+    # ==========================
+    # 重置界面任务状态
+    # ==========================
+
+    def reset(self):
+
+        self.paused = False
+
+        self.clear_popup()
+
+        self.last_qr = None
+
+        self.last_reward = None
+
+        self.last_state = None
+
+        self.last_key_status = False
+
+        self.last_exit_status = False
+
+        self.last_box_moved = False
+
+        self.last_finished = False
+
+        self.current_message = None
+
+        self.expected_qr = None
+
+        self.push_started_at = None
+
+        self.push_elapsed = 0.0
+
+        self.push_active = False
+
+        self.push_completed = False
+
+        self.push_success = False
 
 
     # ==========================
@@ -1477,7 +3335,13 @@ class GameUI:
 
     def close(self):
 
+        if self.closed:
+
+            return
+
         self.running = False
+
+        self.closed = True
 
         pygame.quit()
 

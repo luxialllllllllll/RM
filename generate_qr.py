@@ -1,10 +1,10 @@
-import json
 from pathlib import Path
 
 import qrcode
 
 from maze import QR_POSITIONS
-from clues import CLUES
+
+from clues import CLUES, encode
 
 
 # ==========================
@@ -19,10 +19,71 @@ BORDER = 4
 
 
 # ==========================
-# 创建二维码
+# 箱子二维码
+# ==========================
+
+BOX_CODES = (
+    "BOX_left",
+    "BOX_right"
+)
+
+
+# ==========================
+# 获取全部二维码编号
+# ==========================
+
+def get_all_qr_ids():
+
+    return list(QR_POSITIONS.keys()) + list(BOX_CODES)
+
+
+# ==========================
+# 检查二维码线索配置
+# ==========================
+
+def validate_qrs():
+
+    for qr_id in get_all_qr_ids():
+
+        if qr_id not in CLUES:
+
+            raise ValueError(
+                f"Pista não definida: {qr_id}"
+            )
+
+    print("Configuração dos códigos QR validada.")
+
+    return True
+
+
+# ==========================
+# 创建二维码内容
+# ==========================
+
+def create_payload(qr_id):
+
+    if qr_id not in get_all_qr_ids():
+
+        raise ValueError(
+            f"Código QR desconhecido: {qr_id}"
+        )
+
+    # 统一使用 clues.py 中定义的内容
+    # 不在这里重复定义机关线索
+
+    return encode(qr_id)
+
+
+# ==========================
+# 创建二维码图片
 # ==========================
 
 def generate_qr(content, filename):
+
+    OUTPUT_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
 
     qr = qrcode.QRCode(
 
@@ -56,60 +117,111 @@ def generate_qr(content, filename):
         f"Código QR criado: {path.name}"
     )
 
+    return path
+
 
 # ==========================
-# 创建固定二维码内容
+# 生成单个二维码
 # ==========================
 
-def create_payload(qr_id):
+def generate_single_qr(qr_id):
 
-    payload = {
-        "id": qr_id
+    payload = create_payload(qr_id)
+
+    return generate_qr(
+        payload,
+        f"{qr_id}.png"
+    )
+
+
+# ==========================
+# 显示二维码信息
+# ==========================
+
+def print_qr_information(qr_id):
+
+    clue = CLUES.get(qr_id, {})
+
+    print(f"\nCódigo: {qr_id}")
+
+    print(
+        f"Tipo: {clue.get('type', '-')}"
+    )
+
+    print(
+        f"Direção: {clue.get('direction', '-')}"
+    )
+
+    print(
+        f"Ação: {clue.get('action', '-')}"
+    )
+
+    print(
+        f"Mensagem: {clue.get('message', '-')}"
+    )
+
+    if clue.get("turn"):
+
+        print(
+            f"Rotação: {clue['turn']}"
+        )
+
+        print(
+            f"Ângulo: {clue.get('angle', 90)} graus"
+        )
+
+    if clue.get("next_qr"):
+
+        print(
+            f"Próximo código: {clue['next_qr']}"
+        )
+
+    print(
+        "Desbloqueio de região: "
+        + (
+            "Sim"
+            if clue.get("unlock_region", False)
+            else "Não"
+        )
+    )
+
+
+# ==========================
+# 检查旧版二维码文件
+# ==========================
+
+def check_old_qrs():
+
+    valid_files = {
+        f"{qr_id}.png"
+        for qr_id in get_all_qr_ids()
     }
 
-    clue = CLUES.get(qr_id)
+    old_files = []
 
-    if isinstance(clue, dict):
+    for path in OUTPUT_DIR.glob("*.png"):
 
-        payload.update(clue)
+        if path.name not in valid_files:
 
-    elif isinstance(clue, str):
+            old_files.append(path.name)
 
-        payload["message"] = clue
+    if old_files:
 
-    # 防止线索覆盖二维码编号
-    payload["id"] = qr_id
-
-    # 钥匙二维码
-    if qr_id == "QR13":
-
-        payload["type"] = "KEY"
-
-        payload["message"] = (
-            "Encontraste a chave!"
+        print(
+            "\nAviso: foram encontrados "
+            "ficheiros antigos."
         )
 
-    # 出口二维码
-    elif qr_id == "QR15":
+        for filename in sorted(old_files):
 
-        payload["type"] = "EXIT"
+            print(f" - {filename}")
 
-        payload["message"] = (
-            "Saída encontrada."
+        print(
+            "Estes ficheiros não fazem parte "
+            "do mapa atual."
         )
 
-    else:
-
-        payload.setdefault(
-            "type",
-            "CLUE"
-        )
-
-    return json.dumps(
-        payload,
-        ensure_ascii=False,
-        separators=(",", ":")
-    )
+    return old_files
 
 
 # ==========================
@@ -123,35 +235,58 @@ def main():
         exist_ok=True
     )
 
+    validate_qrs()
+
+    generated_files = []
+
+    print("\nA criar os códigos QR do mapa...\n")
+
     # 生成固定地图二维码
+
     for qr_id in QR_POSITIONS:
 
-        payload = create_payload(qr_id)
+        path = generate_single_qr(qr_id)
 
-        generate_qr(
-            payload,
-            f"{qr_id}.png"
-        )
+        generated_files.append(path)
 
-    # 箱子左侧二维码
-    generate_qr(
-        "BOX_left",
-        "BOX_left.png"
-    )
+    # 生成箱子左右两侧二维码
 
-    # 箱子右侧二维码
-    generate_qr(
-        "BOX_right",
-        "BOX_right.png"
-    )
+    print("\nA criar os códigos QR da caixa...\n")
+
+    for qr_id in BOX_CODES:
+
+        path = generate_single_qr(qr_id)
+
+        generated_files.append(path)
+
+    # 显示全部二维码对应的线索
+
+    print("\nInformações dos códigos QR:")
+
+    for qr_id in get_all_qr_ids():
+
+        print_qr_information(qr_id)
+
+    # 检查是否存在旧版二维码
+    # 不自动删除用户已有的文件
+
+    check_old_qrs()
+
+    # 显示生成结果
+
+    print("\n================================")
+
+    print("Todos os códigos QR foram criados.")
 
     print(
-        "\nTodos os códigos QR foram criados."
+        f"Total: {len(generated_files)}"
     )
 
     print(
         f"Pasta: {OUTPUT_DIR}"
     )
+
+    print("================================")
 
 
 if __name__ == "__main__":

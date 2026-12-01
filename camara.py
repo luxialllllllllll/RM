@@ -14,8 +14,8 @@ from clues import decode, get_clue
 
 CAMERA_ID = 0
 
-CAMERA_WIDTH = 640
-CAMERA_HEIGHT = 480
+CAMERA_WIDTH = 1280
+CAMERA_HEIGHT = 720
 CAMERA_FPS = 30
 
 CAMERA_TIMEOUT = 5.0
@@ -32,16 +32,24 @@ MAX_READ_FAILURES = 30
 
 QR_CONFIRMATIONS = 2
 
-QR_SCAN_TIMEOUT = 5.0
+QR_SCAN_TIMEOUT = 8.0
 QR_SCAN_INTERVAL = 0.2
 
-# 最小二维码面积比例
-# 只用于过滤过小或不稳定的识别结果
-# 不作为机器人停车距离的判断条件
+# 停车后等待摄像头稳定及对焦
+
+QR_FOCUS_WAIT = 1.0
 
 QR_MIN_AREA_RATIO = 0.0
 
 ALIGN_TOLERANCE = 0.08
+
+# 是否启用图像增强
+
+ENABLE_IMAGE_ENHANCEMENT = True
+
+# 图像放大比例
+
+QR_UPSCALE = 1.5
 
 
 # ==========================
@@ -70,7 +78,7 @@ class Camera:
 
         self.camera_id = camera_id
 
-        # 摄像头对象
+        # 初始化摄像头
 
         self.cap = cv2.VideoCapture(
             camera_id,
@@ -84,8 +92,6 @@ class Camera:
             raise RuntimeError(
                 "Não foi possível abrir a câmara."
             )
-
-        # 设置摄像头参数
 
         self.cap.set(
             cv2.CAP_PROP_FRAME_WIDTH,
@@ -107,9 +113,16 @@ class Camera:
             1
         )
 
-        # 二维码检测器
+        # 初始化二维码检测器
 
         self.detector = cv2.QRCodeDetector()
+
+        # 初始化局部对比度增强器
+
+        self.clahe = cv2.createCLAHE(
+            clipLimit=2.0,
+            tileGridSize=(8, 8)
+        )
 
         # 摄像头线程控制
 
@@ -157,7 +170,11 @@ class Camera:
 
         self.successful_scans = 0
 
-        # 启动摄像头读取线程
+        # 记录最近一次成功识别的方法
+
+        self.last_detection_method = None
+
+        # 启动摄像头后台线程
 
         self.thread = Thread(
             target=self.capture_loop,
@@ -165,8 +182,6 @@ class Camera:
         )
 
         self.thread.start()
-
-        # 等待第一帧画面
 
         if not self.frame_event.wait(
             timeout=CAMERA_TIMEOUT
@@ -183,15 +198,34 @@ class Camera:
             self.close()
 
             raise RuntimeError(
-                "Não foi possível receber "
-                "imagens da câmara."
+                "Não foi possível receber imagens."
             )
 
         print("Câmara inicializada.")
 
         print(
-            f"Dispositivo da câmara: "
-            f"{self.camera_id}"
+            f"Dispositivo da câmara: {self.camera_id}"
+        )
+
+        # 显示实际接收到的画面分辨率
+
+        frame = self.read()
+
+        if frame is not None:
+
+            height, width = frame.shape[:2]
+
+            print(
+                f"Resolução real: {width} x {height}"
+            )
+
+        print(
+            "Melhoria de imagem: "
+            + (
+                "Ativada"
+                if ENABLE_IMAGE_ENHANCEMENT
+                else "Desativada"
+            )
         )
 
 
@@ -225,11 +259,10 @@ class Camera:
 
                         self.read_failures += 1
 
-                        failures = self.read_failures
-
-                    if failures >= MAX_READ_FAILURES:
-
-                        with self.lock:
+                        if (
+                            self.read_failures
+                            >= MAX_READ_FAILURES
+                        ):
 
                             self.error_message = (
                                 "Ligação à câmara perdida."
@@ -241,8 +274,8 @@ class Camera:
 
                     continue
 
-                # 保存最新画面
-                # 不在后台线程中识别二维码
+                # 后台线程只负责读取画面
+                # 不执行二维码识别
 
                 with self.lock:
 
@@ -266,9 +299,7 @@ class Camera:
 
                 self.error_message = str(error)
 
-            print(
-                f"Erro da câmara: {error}"
-            )
+            print(f"Erro da câmara: {error}")
 
         finally:
 
@@ -285,11 +316,7 @@ class Camera:
 
     def is_available(self):
 
-        if self.closed:
-
-            return False
-
-        if not self.running:
+        if self.closed or not self.running:
 
             return False
 
@@ -344,8 +371,6 @@ class Camera:
                 - self.latest_frame_time
             )
 
-            # 禁止使用过期画面
-
             if age > FRAME_MAX_AGE:
 
                 return None, None
@@ -357,8 +382,7 @@ class Camera:
 
 
     # ==========================
-    # 获取摄像头画面
-    # 保留原来的接口
+    # 获取最新画面
     # ==========================
 
     def read(self):
@@ -369,7 +393,7 @@ class Camera:
 
 
     # ==========================
-    # 获取最新画面编号
+    # 获取画面编号
     # ==========================
 
     def get_frame_id(self):
@@ -413,8 +437,8 @@ class Camera:
 
             return None
 
-        # 使用 clues.py 中统一的解析接口
-        # 支持普通字符串及 JSON 格式
+        # 保持原来的二维码解析方式
+        # 不需要重新生成二维码
 
         qr_id = decode(raw)
 
@@ -425,9 +449,6 @@ class Camera:
         if qr_id not in VALID_QRS:
 
             return None
-
-        # 使用本地定义的二维码信息
-        # 不直接信任二维码中的任意运动指令
 
         clue = get_clue(qr_id)
 
@@ -471,6 +492,135 @@ class Camera:
 
 
     # ==========================
+    # 转换灰度图像
+    # ==========================
+
+    def to_gray(self, frame):
+
+        if frame.ndim == 2:
+
+            return frame.copy()
+
+        if frame.shape[2] == 4:
+
+            return cv2.cvtColor(
+                frame,
+                cv2.COLOR_BGRA2GRAY
+            )
+
+        if frame.shape[2] == 1:
+
+            return frame[:, :, 0].copy()
+
+        return cv2.cvtColor(
+            frame,
+            cv2.COLOR_BGR2GRAY
+        )
+
+
+    # ==========================
+    # 计算图像清晰度
+    # ==========================
+
+    def get_sharpness(self, frame):
+
+        if not self.is_valid_frame(frame):
+
+            return 0.0
+
+        gray = self.to_gray(frame)
+
+        return float(
+            cv2.Laplacian(
+                gray,
+                cv2.CV_64F
+            ).var()
+        )
+
+
+    # ==========================
+    # 多种图像增强方式
+    # ==========================
+
+    def get_image_variants(self, frame):
+
+        # 第一种：原始画面
+
+        yield "Original", frame
+
+        if not ENABLE_IMAGE_ENHANCEMENT:
+
+            return
+
+        gray = self.to_gray(frame)
+
+        # 第二种：灰度图像
+
+        yield "Cinza", gray
+
+        # 第三种：局部对比度增强
+
+        enhanced = self.clahe.apply(gray)
+
+        yield "CLAHE", enhanced
+
+        # 第四种：图像锐化
+
+        blurred = cv2.GaussianBlur(
+            enhanced,
+            (0, 0),
+            1.0
+        )
+
+        sharpened = cv2.addWeighted(
+            enhanced,
+            1.8,
+            blurred,
+            -0.8,
+            0
+        )
+
+        yield "Nitidez", sharpened
+
+        # 第五种：自适应二值化
+
+        binary = cv2.adaptiveThreshold(
+            enhanced,
+            255,
+            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY,
+            31,
+            5
+        )
+
+        yield "Binário", binary
+
+        # 第六种：全局自动二值化
+
+        _, otsu = cv2.threshold(
+            enhanced,
+            0,
+            255,
+            cv2.THRESH_BINARY
+            | cv2.THRESH_OTSU
+        )
+
+        yield "Otsu", otsu
+
+        # 第七种：放大图像
+
+        enlarged = cv2.resize(
+            sharpened,
+            None,
+            fx=QR_UPSCALE,
+            fy=QR_UPSCALE,
+            interpolation=cv2.INTER_CUBIC
+        )
+
+        yield "Ampliação", enlarged
+
+
+    # ==========================
     # 计算二维码几何信息
     # ==========================
 
@@ -483,11 +633,7 @@ class Camera:
 
         payload = self.parse_qr(raw)
 
-        if payload is None:
-
-            return None
-
-        if points is None:
+        if payload is None or points is None:
 
             return None
 
@@ -512,8 +658,6 @@ class Camera:
 
         height, width = frame.shape[:2]
 
-        # 二维码中心坐标
-
         center_x = float(
             corners[:, 0].mean()
         )
@@ -521,8 +665,6 @@ class Camera:
         center_y = float(
             corners[:, 1].mean()
         )
-
-        # 二维码在画面中的面积
 
         area = abs(
             cv2.contourArea(corners)
@@ -534,8 +676,6 @@ class Camera:
 
         area_ratio = area / (width * height)
 
-        # 计算水平和垂直偏移
-
         error_x = (
             center_x - width / 2
         ) / (width / 2)
@@ -543,8 +683,6 @@ class Camera:
         error_y = (
             center_y - height / 2
         ) / (height / 2)
-
-        # 二维码四条边的长度
 
         top_width = float(
             np.linalg.norm(
@@ -577,9 +715,6 @@ class Camera:
         qr_height = (
             left_height + right_height
         ) / 2
-
-        # 二维码外观形变
-        # 仅作为辅助视觉信息
 
         horizontal_skew = (
             abs(left_height - right_height)
@@ -646,19 +781,59 @@ class Camera:
 
 
     # ==========================
-    # 识别画面中的二维码
-    # 支持同时识别多个二维码
+    # 将增强图像坐标转换回原始画面
     # ==========================
 
-    def detect_all_qrs(self, frame):
+    def restore_corners(
+        self,
+        points,
+        original,
+        processed
+    ):
 
-        if not self.is_valid_frame(frame):
+        if points is None:
 
-            return []
+            return None
+
+        original_height, original_width = (
+            original.shape[:2]
+        )
+
+        processed_height, processed_width = (
+            processed.shape[:2]
+        )
+
+        corners = np.asarray(
+            points,
+            dtype=np.float32
+        ).reshape(-1, 2).copy()
+
+        corners[:, 0] *= (
+            original_width / processed_width
+        )
+
+        corners[:, 1] *= (
+            original_height / processed_height
+        )
+
+        return corners
+
+
+    # ==========================
+    # 识别单种图像
+    # ==========================
+
+    def decode_image(
+        self,
+        original,
+        processed,
+        method,
+        expected=None
+    ):
 
         detections = []
 
-        # 优先尝试多二维码识别
+        # 优先识别多个二维码
 
         try:
 
@@ -669,7 +844,7 @@ class Camera:
 
                 success, decoded, points, _ = (
                     self.detector.detectAndDecodeMulti(
-                        frame
+                        processed
                     )
                 )
 
@@ -684,58 +859,147 @@ class Camera:
 
                             continue
 
-                        detection = (
-                            self.build_detection(
-                                frame,
-                                raw,
-                                corners
-                            )
+                        corners = self.restore_corners(
+                            corners,
+                            original,
+                            processed
+                        )
+
+                        detection = self.build_detection(
+                            original,
+                            raw,
+                            corners
                         )
 
                         if detection is not None:
 
-                            detections.append(
-                                detection
-                            )
+                            detection["method"] = method
 
-        except (cv2.error, ValueError):
+                            detections.append(detection)
+
+        except (cv2.error, ValueError, TypeError):
 
             pass
 
-        # 多二维码识别失败时
-        # 使用普通二维码识别
+        # 没有识别到目标时
+        # 再尝试普通单二维码识别
 
-        if not detections:
+        target_found = any(
+            expected is None
+            or item["id"] == expected
+            for item in detections
+        )
+
+        if not target_found:
 
             try:
 
                 raw, points, _ = (
                     self.detector.detectAndDecode(
-                        frame
+                        processed
                     )
                 )
 
                 if raw and points is not None:
 
-                    detection = (
-                        self.build_detection(
-                            frame,
-                            raw,
-                            points
-                        )
+                    corners = self.restore_corners(
+                        points,
+                        original,
+                        processed
+                    )
+
+                    detection = self.build_detection(
+                        original,
+                        raw,
+                        corners
                     )
 
                     if detection is not None:
 
-                        detections.append(
-                            detection
-                        )
+                        detection["method"] = method
 
-            except (cv2.error, ValueError):
+                        detections.append(detection)
 
-                return []
+            except (
+                cv2.error,
+                ValueError,
+                TypeError
+            ):
 
-        # 面积较大的二维码优先
+                pass
+
+        return detections
+
+
+    # ==========================
+    # 多重二维码识别
+    # ==========================
+
+    def detect_all_qrs(
+        self,
+        frame,
+        expected=None,
+        min_area_ratio=QR_MIN_AREA_RATIO
+    ):
+
+        if not self.is_valid_frame(frame):
+
+            return []
+
+        results = {}
+
+        # 逐种尝试图像处理方式
+        # 识别成功后不再进行无意义的增强
+
+        try:
+
+            for method, processed in (
+                self.get_image_variants(frame)
+            ):
+
+                detections = self.decode_image(
+                    frame,
+                    processed,
+                    method,
+                    expected=expected
+                )
+
+                for detection in detections:
+
+                    qr_id = detection["id"]
+
+                    if (
+                        detection["area_ratio"]
+                        < min_area_ratio
+                    ):
+
+                        continue
+
+                    previous = results.get(qr_id)
+
+                    if (
+                        previous is None
+                        or detection["area_ratio"]
+                        > previous["area_ratio"]
+                    ):
+
+                        results[qr_id] = detection
+
+                if expected is not None:
+
+                    if expected in results:
+
+                        break
+
+                elif results:
+
+                    break
+
+        except (cv2.error, ValueError, TypeError):
+
+            pass
+
+        detections = list(results.values())
 
         detections.sort(
             key=lambda item: item["area_ratio"],
@@ -747,7 +1011,6 @@ class Camera:
 
     # ==========================
     # 获取二维码详细信息
-    # 保留原来的接口
     # ==========================
 
     def detect_qr(
@@ -758,21 +1021,18 @@ class Camera:
     ):
 
         detections = self.detect_all_qrs(
-            frame
+            frame,
+            expected=expected,
+            min_area_ratio=min_area_ratio
         )
 
         for detection in detections:
-
-            # 如果指定目标二维码
-            # 忽略其他二维码
 
             if expected is not None:
 
                 if detection["id"] != expected:
 
                     continue
-
-            # 过滤面积过小的二维码
 
             if (
                 detection["area_ratio"]
@@ -782,6 +1042,10 @@ class Camera:
                 continue
 
             self.last_detection = detection
+
+            self.last_detection_method = (
+                detection.get("method")
+            )
 
             return detection
 
@@ -806,6 +1070,8 @@ class Camera:
 
         self.last_detection = None
 
+        self.last_detection_method = None
+
 
     # ==========================
     # 连续识别确认
@@ -824,7 +1090,7 @@ class Camera:
                 "Número de confirmações inválido."
             )
 
-        # 同一帧画面不能重复计算
+        # 禁止重复使用同一帧画面
 
         if frame_id is not None:
 
@@ -835,9 +1101,7 @@ class Camera:
 
                 return None
 
-            self.last_confirmation_frame_id = (
-                frame_id
-            )
+            self.last_confirmation_frame_id = frame_id
 
         if detection is None:
 
@@ -860,8 +1124,6 @@ class Camera:
             self.confirmed_qr = None
 
             return None
-
-        # 连续识别相同二维码
 
         if qr_id == self.last_qr_id:
 
@@ -900,8 +1162,6 @@ class Camera:
         min_area_ratio=QR_MIN_AREA_RATIO
     ):
 
-        # 首先停止机器人
-
         await robot.stop()
 
         self.reset_confirmation()
@@ -920,13 +1180,14 @@ class Camera:
                     "Código QR desconhecido."
                 )
 
-        # 只有接近障碍物才允许识别
+        if not robot.sensors_available():
+
+            return None
 
         if not robot.is_close_to_wall():
 
             print(
-                "Código QR fora da zona "
-                "de proximidade."
+                "Código QR fora da zona de proximidade."
             )
 
             return None
@@ -935,11 +1196,13 @@ class Camera:
 
             return None
 
-        # 停车后等待画面稳定
+        # 等待手机摄像头稳定和对焦
 
-        await client.sleep(0.3)
+        print(
+            "A aguardar estabilização da imagem..."
+        )
 
-        # 等待停车后产生的新画面
+        await client.sleep(QR_FOCUS_WAIT)
 
         initial_frame_id = self.get_frame_id()
 
@@ -947,9 +1210,7 @@ class Camera:
 
         self.scan_count += 1
 
-        print(
-            "A procurar um código QR..."
-        )
+        print("A procurar um código QR...")
 
         if expected is not None:
 
@@ -976,8 +1237,9 @@ class Camera:
 
                     return None
 
-                # 扫描过程中保持停车
-                # 并继续检查近距离条件
+                if not robot.sensors_available():
+
+                    return None
 
                 if not robot.is_close_to_wall():
 
@@ -987,9 +1249,7 @@ class Camera:
 
                     return None
 
-                frame, frame_id = (
-                    self.read_with_id()
-                )
+                frame, frame_id = self.read_with_id()
 
                 if frame is None:
 
@@ -997,7 +1257,7 @@ class Camera:
 
                     continue
 
-                # 忽略停车之前的画面
+                # 禁止使用停车之前的画面
 
                 if frame_id <= initial_frame_id:
 
@@ -1005,7 +1265,7 @@ class Camera:
 
                     continue
 
-                # 忽略已经处理过的画面
+                # 禁止重复处理同一帧
 
                 if (
                     frame_id
@@ -1022,12 +1282,21 @@ class Camera:
                     min_area_ratio=min_area_ratio
                 )
 
-                confirmed = (
-                    self.confirm_detection(
-                        detection,
-                        frame_id=frame_id,
-                        required=confirmations
-                    )
+                if cancelled and cancelled():
+
+                    return None
+
+                if (
+                    not robot.sensors_available()
+                    or not robot.is_close_to_wall()
+                ):
+
+                    return None
+
+                confirmed = self.confirm_detection(
+                    detection,
+                    frame_id=frame_id,
+                    required=confirmations
                 )
 
                 if confirmed is not None:
@@ -1039,6 +1308,16 @@ class Camera:
                         f"{confirmed['id']}"
                     )
 
+                    print(
+                        f"Método de leitura: "
+                        f"{confirmed.get('method', '-')}"
+                    )
+
+                    print(
+                        f"Área relativa: "
+                        f"{confirmed['area_ratio']:.1%}"
+                    )
+
                     return confirmed
 
                 await client.sleep(interval)
@@ -1046,6 +1325,16 @@ class Camera:
             print(
                 "Nenhum código QR confirmado."
             )
+
+            frame = self.read()
+
+            if frame is not None:
+
+                sharpness = self.get_sharpness(frame)
+
+                print(
+                    f"Índice de nitidez: {sharpness:.1f}"
+                )
 
             return None
 
@@ -1145,7 +1434,7 @@ class Camera:
 
 
     # ==========================
-    # 判断是否识别到箱子左侧
+    # 判断箱子左侧二维码
     # ==========================
 
     def is_box_left(self, detection):
@@ -1157,7 +1446,7 @@ class Camera:
 
 
     # ==========================
-    # 判断是否识别到箱子右侧
+    # 判断箱子右侧二维码
     # ==========================
 
     def is_box_right(self, detection):
@@ -1169,7 +1458,7 @@ class Camera:
 
 
     # ==========================
-    # 获取二维码面积比例
+    # 获取二维码面积
     # ==========================
 
     def get_qr_area(self, detection):
@@ -1184,7 +1473,7 @@ class Camera:
 
 
     # ==========================
-    # 获取最近一次识别结果
+    # 获取最近识别结果
     # ==========================
 
     def get_last_detection(self):
@@ -1221,8 +1510,6 @@ class Camera:
 
         center_y = height // 2
 
-        # 允许的中心偏移范围
-
         margin = int(
             width / 2 * tolerance
         )
@@ -1230,8 +1517,6 @@ class Camera:
         left_x = center_x - margin
 
         right_x = center_x + margin
-
-        # 中心允许区域
 
         overlay = frame.copy()
 
@@ -1252,8 +1537,6 @@ class Camera:
             frame
         )
 
-        # 中心竖线
-
         cv2.line(
             frame,
             (center_x, 0),
@@ -1262,8 +1545,6 @@ class Camera:
             1
         )
 
-        # 中心横线
-
         cv2.line(
             frame,
             (center_x - 20, center_y),
@@ -1271,8 +1552,6 @@ class Camera:
             (0, 255, 0),
             1
         )
-
-        # 对准范围边界
 
         cv2.line(
             frame,
@@ -1310,15 +1589,11 @@ class Camera:
 
         if show_alignment:
 
-            frame = self.draw_alignment(
-                frame
-            )
+            frame = self.draw_alignment(frame)
 
         if detection is None:
 
             return frame
-
-        # 避免绘制过期识别结果
 
         timestamp = detection.get("timestamp")
 
@@ -1339,18 +1614,38 @@ class Camera:
 
         corners = np.asarray(
             corners,
-            dtype=np.int32
-        ).reshape(-1, 2)
+            dtype=np.float32
+        ).reshape(-1, 2).copy()
 
         if len(corners) != 4:
 
             return frame
 
-        # 判断二维码是否居中
+        height, width = frame.shape[:2]
 
-        centered = self.is_centered(
-            detection
+        # 防止画面分辨率变化导致识别框错位
+
+        original_width = detection.get(
+            "frame_width",
+            width
         )
+
+        original_height = detection.get(
+            "frame_height",
+            height
+        )
+
+        scale_x = width / max(original_width, 1)
+
+        scale_y = height / max(original_height, 1)
+
+        corners[:, 0] *= scale_x
+
+        corners[:, 1] *= scale_y
+
+        corners = corners.astype(np.int32)
+
+        centered = self.is_centered(detection)
 
         if centered:
 
@@ -1360,8 +1655,6 @@ class Camera:
 
             color = (0, 180, 255)
 
-        # 绘制二维码边框
-
         cv2.polylines(
             frame,
             [corners],
@@ -1370,13 +1663,15 @@ class Camera:
             2
         )
 
-        # 绘制二维码中心点
-
         center = (
 
-            int(detection["center_x"]),
+            int(
+                detection["center_x"] * scale_x
+            ),
 
-            int(detection["center_y"])
+            int(
+                detection["center_y"] * scale_y
+            )
         )
 
         cv2.circle(
@@ -1386,10 +1681,6 @@ class Camera:
             (0, 255, 255),
             -1
         )
-
-        # 获取文字位置
-
-        height, width = frame.shape[:2]
 
         text_x = max(
             5,
@@ -1416,11 +1707,26 @@ class Camera:
             2
         )
 
-        # 显示二维码面积比例
+        # 显示识别方式
 
-        area = (
-            detection["area_ratio"] * 100
+        method = detection.get(
+            "method",
+            "Original"
         )
+
+        cv2.putText(
+            frame,
+            f"Metodo: {method}",
+            (10, height - 65),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            color,
+            1
+        )
+
+        # 显示二维码面积
+
+        area = detection["area_ratio"] * 100
 
         cv2.putText(
             frame,
@@ -1446,14 +1752,12 @@ class Camera:
             1
         )
 
-        # 箱子视觉对准状态
+        # 显示箱子对准状态
 
         if detection["id"] == "BOX_left":
 
-            direction = (
-                self.get_alignment_direction(
-                    detection
-                )
+            direction = self.get_alignment_direction(
+                detection
             )
 
             messages = {
@@ -1485,7 +1789,6 @@ class Camera:
 
     # ==========================
     # 获取摄像头状态
-    # 提供给 UI 模块
     # ==========================
 
     def get_status(self):
@@ -1550,6 +1853,10 @@ class Camera:
                 self.scan_started_at is not None
             ),
 
+            "detection_method": (
+                self.last_detection_method
+            ),
+
             "error": error_message
         }
 
@@ -1568,8 +1875,6 @@ class Camera:
 
         self.stop_event.set()
 
-        # 等待后台线程退出
-
         if self.thread.is_alive():
 
             self.thread.join(timeout=2.0)
@@ -1577,8 +1882,7 @@ class Camera:
         if self.thread.is_alive():
 
             print(
-                "A aguardar o encerramento "
-                "da câmara."
+                "A aguardar o encerramento da câmara."
             )
 
         self.running = False

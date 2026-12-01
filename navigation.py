@@ -5,12 +5,15 @@ from robot import (
     BLOCKED,
     TIMEOUT,
     RETREAT_TIME,
-    MAX_FORWARD_TIME
+    MAX_FORWARD_TIME,
+    CELL_MOVE_TIME,
+    MAX_SEGMENT_TIME,
+    MAX_MOVE_TIME
 )
 
 
 # ==========================
-# 地图方向
+# 方向配置
 # ==========================
 
 NORTH = 0
@@ -34,7 +37,7 @@ DIRECTION_NAMES = (
 
 
 # ==========================
-# 导航定位状态
+# 定位状态
 # ==========================
 
 CONFIRMED = "CONFIRMED"
@@ -43,7 +46,7 @@ UNKNOWN = "UNKNOWN"
 
 
 # ==========================
-# 导航执行状态
+# 导航状态
 # ==========================
 
 IDLE = "IDLE"
@@ -55,71 +58,80 @@ RECOVERING = "RECOVERING"
 ERROR = "ERROR"
 
 
+# ==========================
+# 连续导航配置
+# ==========================
+
+# 每次最多连续移动六个逻辑格子
+MAX_CONTINUOUS_CELLS = 6
+
+# 两次二维码定位之间允许的最大估计步数
+MAX_ESTIMATED_STEPS = 6
+
+
+# ==========================
+# 导航控制器
+# ==========================
+
 class Navigation:
 
     def __init__(self, heading=NORTH):
 
         if heading not in range(4):
 
-            raise ValueError("Direção inicial inválida.")
-
-        # 当前估计朝向
+            raise ValueError(
+                "Direção inicial inválida."
+            )
 
         self.heading = heading
 
         self.heading_valid = True
-
-        # 当前位置是否具有可用的导航参考
-
         self.position_valid = True
 
         self.position_status = CONFIRMED
 
-        # 导航状态
-
         self.state = IDLE
 
         self.last_command = None
-
         self.last_result = None
-
         self.last_target = None
 
-        # 路径执行记录
-
         self.executed_steps = 0
-
         self.failed_steps = 0
-
-        # 重新定位次数
 
         self.relocalization_count = 0
 
-        # 连续估计运动次数
-
         self.estimated_steps = 0
 
-        # 限制连续估计运动
-        # 避免定时运动误差无限累积
+        self.max_estimated_steps = (
+            MAX_ESTIMATED_STEPS
+        )
 
-        self.max_estimated_steps = 6
+        # 连续路径执行记录
+
+        self.last_segment = []
+
+        self.last_segment_steps = 0
+
+        self.completed_segments = 0
+
+        self.failed_segments = 0
 
 
     # ==========================
-    # 判断是否取消运动
+    # 检查取消操作
     # ==========================
 
     def is_cancelled(self, cancelled=None):
 
         if cancelled is None:
-
             return False
 
         return bool(cancelled())
 
 
     # ==========================
-    # 获取目标方向
+    # 计算目标方向
     # ==========================
 
     def get_desired_heading(
@@ -177,7 +189,7 @@ class Navigation:
 
 
     # ==========================
-    # 计算指定方向的旋转指令
+    # 计算转向指令
     # ==========================
 
     def get_turn_commands(self, desired):
@@ -188,7 +200,9 @@ class Navigation:
 
             if desired not in DIRECTION_NAMES:
 
-                raise ValueError("Direção inválida.")
+                raise ValueError(
+                    "Direção inválida."
+                )
 
             desired = DIRECTION_NAMES.index(
                 desired
@@ -196,7 +210,9 @@ class Navigation:
 
         if desired not in range(4):
 
-            raise ValueError("Direção inválida.")
+            raise ValueError(
+                "Direção inválida."
+            )
 
         turn = (
             desired - self.heading
@@ -211,7 +227,7 @@ class Navigation:
 
 
     # ==========================
-    # 更新机器人逻辑方向
+    # 更新旋转后的逻辑方向
     # ==========================
 
     def confirm_turn(self, command):
@@ -242,7 +258,7 @@ class Navigation:
 
 
     # ==========================
-    # 同步地图中的机器人方向
+    # 同步地图中的方向
     # ==========================
 
     def sync_heading(self, fog_map):
@@ -254,10 +270,6 @@ class Navigation:
 
     # ==========================
     # 执行90度旋转
-    # ==========================
-
-        # ==========================
-    # 执行90度旋转并同步定位状态
     # ==========================
 
     async def execute_turn(
@@ -272,9 +284,14 @@ class Navigation:
 
         direction = direction.upper()
 
-        if direction not in ("LEFT", "RIGHT"):
+        if direction not in (
+            "LEFT",
+            "RIGHT"
+        ):
 
-            raise ValueError("Rotação inválida.")
+            raise ValueError(
+                "Rotação inválida."
+            )
 
         if self.is_cancelled(cancelled):
 
@@ -288,7 +305,9 @@ class Navigation:
 
             await robot.stop()
 
-            print("Orientação não confirmada.")
+            print(
+                "Orientação não confirmada."
+            )
 
             return False
 
@@ -298,15 +317,12 @@ class Navigation:
 
         try:
 
-            # 确保机器人已经完全停止
+            # 不再额外等待0.3秒
+            # 底层rotate负责必要的停车等待
 
-            await robot.stop_and_wait(client)
-
-            # 检查传感器
+            await robot.stop()
 
             if not robot.sensors_available():
-
-                await robot.stop()
 
                 self.last_result = "SENSOR_ERROR"
 
@@ -314,9 +330,12 @@ class Navigation:
 
                 return False
 
-            # 判断旋转时是否可能触发保护性后退
+            # 使用独立的转向保护阈值
+            # 不再使用普通前进减速阈值
 
-            retreat_required = robot.should_slow_down()
+            retreat_required = (
+                robot.needs_turn_retreat()
+            )
 
             if retreat_required:
 
@@ -325,17 +344,12 @@ class Navigation:
                     "a posição do robô."
                 )
 
-                # 保留最后确认坐标
-                # 但不再认为当前位置准确
-
                 self.invalidate_position(
                     fog_map,
                     source="TURN_CLEARANCE"
                 )
 
                 fog_map.clear_planned_path()
-
-            # 执行安全旋转
 
             success = await robot.rotate(
                 client,
@@ -349,9 +363,22 @@ class Navigation:
                 robot.get_motion_result()
             )
 
-            if not success:
+            # 检查旋转过程中是否实际发生后退
 
-                # 旋转失败后不能假设方向准确
+            if robot.did_retreat_during_rotation():
+
+                self.invalidate_position(
+                    fog_map,
+                    source="TURN_RETREAT"
+                )
+
+                fog_map.clear_planned_path()
+
+                print(
+                    "Recuo durante a rotação."
+                )
+
+            if not success:
 
                 self.heading_valid = False
 
@@ -362,17 +389,17 @@ class Navigation:
 
                 fog_map.clear_planned_path()
 
-                print("Rotação interrompida.")
+                print(
+                    "Rotação interrompida."
+                )
 
                 return False
 
-            # 更新机器人逻辑方向
+            # 更新旋转后的方向
 
             self.confirm_turn(direction)
 
             self.sync_heading(fog_map)
-
-            # 根据定位状态决定下一步
 
             if not self.position_valid:
 
@@ -412,7 +439,11 @@ class Navigation:
 
         finally:
 
+            # 只保证停车，不重复等待
+
             await robot.stop()
+
+
     # ==========================
     # 执行180度旋转
     # ==========================
@@ -446,7 +477,7 @@ class Navigation:
 
 
     # ==========================
-    # 转向指定地图方向
+    # 转向指定绝对方向
     # ==========================
 
     async def face_direction(
@@ -488,7 +519,7 @@ class Navigation:
 
 
     # ==========================
-    # 判断是否可以继续网格导航
+    # 检查是否可以执行地图导航
     # ==========================
 
     def can_navigate(self):
@@ -509,6 +540,44 @@ class Navigation:
             return False
 
         return True
+
+
+    # ==========================
+    # 获取剩余估计步数
+    # ==========================
+
+    def get_remaining_estimated_steps(self):
+
+        return max(
+            0,
+            self.max_estimated_steps
+            - self.estimated_steps
+        )
+
+
+    # ==========================
+    # 获取连续运动允许的最大步数
+    # ==========================
+
+    def get_max_segment_steps(self):
+
+        time_limit = min(
+            MAX_SEGMENT_TIME,
+            MAX_MOVE_TIME
+        )
+
+        time_steps = int(
+            time_limit / CELL_MOVE_TIME
+        )
+
+        return max(
+            0,
+            min(
+                MAX_CONTINUOUS_CELLS,
+                time_steps,
+                self.get_remaining_estimated_steps()
+            )
+        )
 
 
     # ==========================
@@ -541,9 +610,6 @@ class Navigation:
 
         self.position_status = ESTIMATED
 
-        # 估计位置可以用于有限的导航
-        # 但不代表已经精确定位
-
         self.position_valid = True
 
         self.estimated_steps += 1
@@ -556,26 +622,228 @@ class Navigation:
 
 
     # ==========================
-    # 执行一个地图路径单位
+    # 验证连续路径是否合法
     # ==========================
 
-    async def execute_step(
+    def validate_path(
+        self,
+        fog_map,
+        path
+    ):
+
+        if not path:
+
+            return False
+
+        path = [
+            tuple(position)
+            for position in path
+        ]
+
+        current = tuple(
+            fog_map.robot_position
+        )
+
+        if path[0] != current:
+
+            print(
+                "O caminho não começa "
+                "na posição atual."
+            )
+
+            return False
+
+        for previous, target in zip(
+            path,
+            path[1:]
+        ):
+
+            delta = (
+                target[0] - previous[0],
+                target[1] - previous[1]
+            )
+
+            if delta not in DIRECTIONS:
+
+                print(
+                    "Caminho inválido."
+                )
+
+                return False
+
+            if not fog_map.is_navigation_walkable(
+                *target
+            ):
+
+                print(
+                    f"Posição bloqueada "
+                    f"ou desconhecida: {target}"
+                )
+
+                return False
+
+        return True
+
+
+    # ==========================
+    # 提取连续同方向的路径
+    # ==========================
+
+    def get_straight_segment(
+        self,
+        fog_map,
+        path,
+        max_steps=None
+    ):
+
+        if not path or len(path) < 2:
+
+            return []
+
+        if not self.can_navigate():
+
+            return []
+
+        path = [
+            tuple(position)
+            for position in path
+        ]
+
+        current = tuple(
+            fog_map.robot_position
+        )
+
+        if path[0] != current:
+
+            return []
+
+        limit = self.get_max_segment_steps()
+
+        if max_steps is not None:
+
+            limit = min(
+                limit,
+                max(0, int(max_steps))
+            )
+
+        if limit <= 0:
+
+            return []
+
+        direction = (
+            path[1][0] - path[0][0],
+            path[1][1] - path[0][1]
+        )
+
+        if direction not in DIRECTIONS:
+
+            return []
+
+        segment = [path[0]]
+
+        for previous, target in zip(
+            path,
+            path[1:]
+        ):
+
+            if len(segment) - 1 >= limit:
+
+                break
+
+            delta = (
+                target[0] - previous[0],
+                target[1] - previous[1]
+            )
+
+            # 遇到拐角就结束当前连续路径
+
+            if delta != direction:
+
+                break
+
+            # 不允许经过未知区域或障碍物
+
+            if not fog_map.is_navigation_walkable(
+                *target
+            ):
+
+                break
+
+            segment.append(target)
+
+        if len(segment) < 2:
+
+            return []
+
+        return segment
+
+
+    # ==========================
+    # 清除连续路径执行记录
+    # ==========================
+
+    def clear_segment(self):
+
+        self.last_segment = []
+
+        self.last_segment_steps = 0
+
+
+    # ==========================
+    # 处理连续路径失败
+    # ==========================
+
+    def fail_segment(
+        self,
+        fog_map,
+        result,
+        source=None
+    ):
+
+        self.last_result = result
+
+        self.failed_steps += 1
+
+        self.failed_segments += 1
+
+        self.last_segment_steps = 0
+
+        fog_map.clear_planned_path()
+
+        if source is not None:
+
+            self.invalidate_position(
+                fog_map,
+                source=source
+            )
+
+        elif not self.position_valid:
+
+            self.state = RELOCALIZING
+
+        else:
+
+            self.state = REPLANNING
+
+        return False
+
+
+    # ==========================
+    # 执行连续直线路径
+    # ==========================
+
+    async def execute_segment(
         self,
         client,
         robot,
         fog_map,
-        target,
+        path,
         cancelled=None,
-        clearance_confirmed=False,
-        on_update=None
+        on_update=None,
+        max_steps=None
     ):
 
-        # 保留旧参数以兼容其他模块
-        # 不要求预先登记旋转位置
-
-        target = tuple(target)
-
-        self.last_target = target
+        self.clear_segment()
 
         try:
 
@@ -596,186 +864,259 @@ class Navigation:
 
                 return False
 
-            if not fog_map.is_navigation_walkable(
-                *target
-            ):
+            if not robot.sensors_available():
 
-                self.state = REPLANNING
-
-                self.last_result = BLOCKED
-
-                print(
-                    "Destino bloqueado ou desconhecido."
+                return self.fail_segment(
+                    fog_map,
+                    "SENSOR_ERROR"
                 )
 
-                return False
-
-            current = fog_map.robot_position
-
-            commands = self.commands(
-                current,
-                target
+            segment = self.get_straight_segment(
+                fog_map,
+                path,
+                max_steps=max_steps
             )
+
+            if not segment:
+
+                return self.fail_segment(
+                    fog_map,
+                    BLOCKED
+                )
+
+            self.last_segment = list(segment)
+
+            cells = len(segment) - 1
+
+            current = segment[0]
+
+            target = segment[-1]
+
+            self.last_target = target
+
+            desired = self.get_desired_heading(
+                current,
+                segment[1]
+            )
+
+            print("============================")
+
+            print(
+                f"Segmento planeado: {segment}"
+            )
+
+            print(
+                f"Células consecutivas: {cells}"
+            )
+
+            # 计算目标方向与当前方向的差值
+
+            difference = (
+                desired - self.heading
+            ) % 4
+
+            backward = difference == 2
+
+            # 保留原来的反向路径后退逻辑
+
+            if not backward:
+
+                success = await self.face_direction(
+                    client,
+                    robot,
+                    fog_map,
+                    desired,
+                    cancelled=cancelled,
+                    on_update=on_update
+                )
+
+                if not success:
+
+                    return self.fail_segment(
+                        fog_map,
+                        robot.get_motion_result()
+                    )
+
+            # 旋转过程中发生后退时
+            # 旧路径不再有效
+
+            if not self.can_navigate():
+
+                print(
+                    "Segmento interrompido "
+                    "para nova localização."
+                )
+
+                return self.fail_segment(
+                    fog_map,
+                    BLOCKED
+                )
+
+            # 再次检查取消操作
+
+            if self.is_cancelled(cancelled):
+
+                return self.fail_segment(
+                    fog_map,
+                    CANCELLED
+                )
+
+            # 再次检查传感器
+
+            if not robot.sensors_available():
+
+                return self.fail_segment(
+                    fog_map,
+                    "SENSOR_ERROR"
+                )
+
+            # 确认旋转后地图位置没有发生变化
+
+            if tuple(
+                fog_map.robot_position
+            ) != current:
+
+                return self.fail_segment(
+                    fog_map,
+                    BLOCKED,
+                    source="SEGMENT_POSITION_CHANGED"
+                )
+
+            # 重新检查整个直线段
+
+            if not self.validate_path(
+                fog_map,
+                segment
+            ):
+
+                return self.fail_segment(
+                    fog_map,
+                    BLOCKED
+                )
+
+            # 前进或后退前的障碍物检测
+
+            if backward:
+
+                if robot.has_rear_obstacle():
+
+                    print(
+                        "Passagem traseira bloqueada."
+                    )
+
+                    return self.fail_segment(
+                        fog_map,
+                        OBSTACLE
+                    )
+
+                self.last_command = "BACKWARD"
+
+            else:
+
+                if robot.has_obstacle():
+
+                    print(
+                        "Passagem frontal bloqueada."
+                    )
+
+                    return self.fail_segment(
+                        fog_map,
+                        OBSTACLE
+                    )
+
+                self.last_command = "FORWARD"
 
             self.state = MOVING
 
-            for command in commands:
+            print(
+                f"A executar {cells} "
+                "células sem paragens intermédias."
+            )
 
-                self.last_command = command
+            # 核心修改
+            # 多个格子合并为一次连续电机运动
 
-                if self.is_cancelled(cancelled):
+            success = await robot.move_cells(
+                client,
+                cells,
+                backward=backward,
+                cancelled=cancelled,
+                on_update=on_update
+            )
 
-                    self.last_result = CANCELLED
+            self.last_result = (
+                robot.get_motion_result()
+            )
 
-                    return False
+            if not success:
 
-                # ==========================
-                # 执行旋转
-                # ==========================
+                print(
+                    "Movimento contínuo "
+                    "interrompido."
+                )
 
-                if command in (
-                    "LEFT",
-                    "RIGHT"
-                ):
+                # 无法确定中途实际走了多少格
+                # 不更新任何未经确认的目标位置
 
-                    success = (
-                        await self.execute_turn(
-                            client,
-                            robot,
-                            fog_map,
-                            command,
-                            cancelled=cancelled,
-                            on_update=on_update
-                        )
+                return self.fail_segment(
+                    fog_map,
+                    self.last_result,
+                    source="SEGMENT_INTERRUPTED"
+                )
+
+            # 连续运动完成后更新估计路径
+            # 不把这些位置标记为二维码确认位置
+
+            for position in segment[1:]:
+
+                success = (
+                    self.update_estimated_position(
+                        fog_map,
+                        position,
+                        source="CONTINUOUS_SEGMENT"
+                    )
+                )
+
+                if not success:
+
+                    return self.fail_segment(
+                        fog_map,
+                        BLOCKED,
+                        source="SEGMENT_UPDATE_FAILED"
                     )
 
-                    if not success:
+                self.executed_steps += 1
 
-                        self.failed_steps += 1
+                self.last_segment_steps += 1
 
-                        fog_map.clear_planned_path()
-
-                        return False
-
-                    # 保护性后退后停止执行旧路径
-
-                    if not self.position_valid:
-
-                        self.state = RELOCALIZING
-
-                        fog_map.clear_planned_path()
-
-                        print(
-                            "Caminho interrompido "
-                            "para nova localização."
-                        )
-
-                        return False
-
-                # ==========================
-                # 执行前进
-                # ==========================
-
-                elif command == "FORWARD":
-
-                    self.state = MOVING
-
-                    if robot.has_obstacle():
-
-                        self.last_result = OBSTACLE
-
-                        self.state = REPLANNING
-
-                        self.failed_steps += 1
-
-                        print("Passagem bloqueada.")
-
-                        return False
-
-                    success = await robot.move_cell(
-                        client,
-                        cancelled=cancelled,
-                        on_update=on_update
-                    )
-
-                    self.last_result = (
-                        robot.get_motion_result()
-                    )
-
-                    if not success:
-
-                        self.failed_steps += 1
-
-                        self.invalidate_position(
-                            fog_map,
-                            source="FORWARD_INTERRUPTED"
-                        )
-
-                        return False
-
-                # ==========================
-                # 执行后退
-                # ==========================
-
-                elif command == "BACKWARD":
-
-                    self.state = MOVING
-
-                    if robot.has_rear_obstacle():
-
-                        self.last_result = OBSTACLE
-
-                        self.state = REPLANNING
-
-                        self.failed_steps += 1
-
-                        print(
-                            "Passagem traseira bloqueada."
-                        )
-
-                        return False
-
-                    success = (
-                        await robot.move_cell_backward(
-                            client,
-                            cancelled=cancelled,
-                            on_update=on_update
-                        )
-                    )
-
-                    self.last_result = (
-                        robot.get_motion_result()
-                    )
-
-                    if not success:
-
-                        self.failed_steps += 1
-
-                        self.invalidate_position(
-                            fog_map,
-                            source="BACKWARD_INTERRUPTED"
-                        )
-
-                        return False
-
-            # ==========================
-            # 更新运动后的逻辑位置
-            # ==========================
-
-            if not self.update_estimated_position(
-                fog_map,
-                target
-            ):
-
-                self.failed_steps += 1
-
-                return False
-
-            self.executed_steps += 1
+            self.completed_segments += 1
 
             self.last_result = COMPLETED
 
-            self.state = IDLE
+            if self.can_navigate():
+
+                self.state = IDLE
+
+            else:
+
+                self.state = RELOCALIZING
+
+                print(
+                    "Limite de posição "
+                    "estimada atingido."
+                )
+
+            print(
+                f"Segmento concluído: "
+                f"{self.last_segment_steps} células."
+            )
+
+            print(
+                f"Posição estimada final: "
+                f"{fog_map.robot_position}"
+            )
+
+            print("============================")
 
             return True
 
@@ -783,10 +1124,14 @@ class Navigation:
 
             self.failed_steps += 1
 
+            self.failed_segments += 1
+
             self.invalidate_position(
                 fog_map,
-                source="NAVIGATION_ERROR"
+                source="SEGMENT_ERROR"
             )
+
+            fog_map.clear_planned_path()
 
             self.state = ERROR
 
@@ -794,11 +1139,52 @@ class Navigation:
 
         finally:
 
+            # 底层运动已经完成停车等待
+            # 不再增加额外等待时间
+
             await robot.stop()
 
 
     # ==========================
-    # 连续执行规划路径
+    # 执行单个逻辑格子
+    # ==========================
+
+    async def execute_step(
+        self,
+        client,
+        robot,
+        fog_map,
+        target,
+        cancelled=None,
+        clearance_confirmed=False,
+        on_update=None
+    ):
+
+        target = tuple(target)
+
+        current = tuple(
+            fog_map.robot_position
+        )
+
+        # 保留原来的单步导航接口
+        # 内部统一使用连续路径执行器
+
+        return await self.execute_segment(
+            client,
+            robot,
+            fog_map,
+            [
+                current,
+                target
+            ],
+            cancelled=cancelled,
+            on_update=on_update,
+            max_steps=1
+        )
+
+
+    # ==========================
+    # 执行完整规划路径
     # ==========================
 
     async def execute_path(
@@ -821,48 +1207,35 @@ class Navigation:
             for position in path
         ]
 
-        current = fog_map.robot_position
-
-        # 路径必须从机器人当前位置开始
-
-        if path[0] != current:
-
-            print(
-                "O caminho não começa "
-                "na posição atual."
-            )
+        if not self.validate_path(
+            fog_map,
+            path
+        ):
 
             return False
 
-        # 检查路径中每一步是否合法
+        if len(path) == 1:
 
-        for previous, target in zip(
-            path,
-            path[1:]
-        ):
+            self.last_result = COMPLETED
 
-            delta = (
-                target[0] - previous[0],
-                target[1] - previous[1]
-            )
+            return True
 
-            if delta not in DIRECTIONS:
-
-                print("Caminho inválido.")
-
-                return False
-
-        steps = path[1:]
+        total_steps = len(path) - 1
 
         if max_steps is not None:
 
-            steps = steps[:max_steps]
+            total_steps = min(
+                total_steps,
+                max(0, int(max_steps))
+            )
+
+        index = 0
 
         fog_map.set_planned_path(path)
 
         try:
 
-            for index, target in enumerate(steps, start=1):
+            while index < total_steps:
 
                 if self.is_cancelled(cancelled):
 
@@ -870,35 +1243,66 @@ class Navigation:
 
                     return False
 
-                success = await self.execute_step(
+                if not self.can_navigate():
+
+                    self.state = RELOCALIZING
+
+                    fog_map.clear_planned_path()
+
+                    return False
+
+                remaining_steps = (
+                    total_steps - index
+                )
+
+                remaining_path = path[index:]
+
+                success = await self.execute_segment(
                     client,
                     robot,
                     fog_map,
-                    target,
+                    remaining_path,
                     cancelled=cancelled,
-                    on_update=on_update
+                    on_update=on_update,
+                    max_steps=remaining_steps
                 )
 
                 if not success:
 
                     fog_map.clear_planned_path()
 
-                    if self.position_valid:
+                    return False
 
-                        self.state = REPLANNING
+                moved = self.last_segment_steps
 
-                    else:
+                if moved <= 0:
 
-                        self.state = RELOCALIZING
+                    fog_map.clear_planned_path()
+
+                    self.state = REPLANNING
 
                     return False
 
-                # 更新剩余路径
-
+                index += moved
 
                 fog_map.set_planned_path(
                     path[index:]
                 )
+
+                # 当前位置与路径估计位置不一致
+
+                if tuple(
+                    fog_map.robot_position
+                ) != path[index]:
+
+                    self.invalidate_position(
+                        fog_map,
+                        source="PATH_POSITION_MISMATCH"
+                    )
+
+                    fog_map.clear_planned_path()
+
+                    return False
 
             return True
 
@@ -908,7 +1312,7 @@ class Navigation:
 
 
     # ==========================
-    # 沿直线前进直到遇到障碍物
+    # 持续前进直到遇到障碍物
     # ==========================
 
     async def advance_until_obstacle(
@@ -921,33 +1325,76 @@ class Navigation:
         max_duration=MAX_FORWARD_TIME
     ):
 
-        # 此模式不依赖精确网格坐标
-        # 用于寻找墙壁、箱子和二维码
-
         self.state = MOVING
 
         self.last_command = "FORWARD"
 
+        self.clear_segment()
+
         try:
 
-            result = (
-                await robot.move_until_obstacle(
-                    client,
-                    max_duration=max_duration,
-                    cancelled=cancelled,
-                    on_update=on_update
+            if self.is_cancelled(cancelled):
+
+                self.last_result = CANCELLED
+
+                return CANCELLED
+
+            if not self.heading_valid:
+
+                self.last_result = BLOCKED
+
+                self.state = RELOCALIZING
+
+                print(
+                    "Orientação desconhecida."
                 )
+
+                return BLOCKED
+
+            if not robot.sensors_available():
+
+                self.last_result = "SENSOR_ERROR"
+
+                self.state = ERROR
+
+                return "SENSOR_ERROR"
+
+            # 已经到达停车位置时
+            # 不再启动电机
+
+            if robot.is_close_to_wall():
+
+                self.last_result = OBSTACLE
+
+                print(
+                    "Robô já se encontra "
+                    "junto à parede."
+                )
+
+                return OBSTACLE
+
+            # 使用新版底层连续运动控制
+            # 自动渐进加速及减速
+
+            result = await robot.move_until_obstacle(
+                client,
+                max_duration=max_duration,
+                cancelled=cancelled,
+                on_update=on_update,
+                adaptive_speed=True
             )
 
             self.last_result = result
 
-            # 连续直线运动后无法确定准确坐标
-            # 等待固定二维码重新定位
+            # 持续运动没有精确距离信息
+            # 必须重新通过二维码确认位置
 
             self.invalidate_position(
                 fog_map,
                 source="CONTINUOUS_MOVEMENT"
             )
+
+            fog_map.clear_planned_path()
 
             if result == OBSTACLE:
 
@@ -955,7 +1402,8 @@ class Navigation:
 
                 print(
                     "Obstáculo encontrado. "
-                    "A aguardar leitura do código QR."
+                    "A aguardar leitura "
+                    "do código QR."
                 )
 
             elif result == TIMEOUT:
@@ -970,7 +1418,9 @@ class Navigation:
 
                 self.state = RECOVERING
 
-                print("Passagem bloqueada.")
+                print(
+                    "Passagem bloqueada."
+                )
 
             elif result == CANCELLED:
 
@@ -982,13 +1432,26 @@ class Navigation:
 
             return result
 
+        except Exception:
+
+            self.invalidate_position(
+                fog_map,
+                source="CONTINUOUS_MOVEMENT_ERROR"
+            )
+
+            fog_map.clear_planned_path()
+
+            self.state = ERROR
+
+            raise
+
         finally:
 
             await robot.stop()
 
 
     # ==========================
-    # 执行二维码提供的相对转向
+    # 执行相对运动指令
     # ==========================
 
     async def execute_relative_action(
@@ -1001,15 +1464,12 @@ class Navigation:
         on_update=None
     ):
 
-        if not isinstance(action, str):
-
-            return False
-
         action = action.upper()
 
         if action in (
             "LEFT",
-            "TURN_LEFT"
+            "TURN_LEFT",
+            "COUNTERCLOCKWISE_90"
         ):
 
             return await self.execute_turn(
@@ -1081,13 +1541,15 @@ class Navigation:
 
             return True
 
-        print(f"Ação desconhecida: {action}")
+        print(
+            f"Ação desconhecida: {action}"
+        )
 
         return False
 
 
     # ==========================
-    # 执行地图方向线索
+    # 根据二维码方向线索移动
     # ==========================
 
     async def follow_direction_hint(
@@ -1129,7 +1591,7 @@ class Navigation:
 
 
     # ==========================
-    # 后退脱离墙壁或箱子
+    # 遇到障碍物后退
     # ==========================
 
     async def retreat_from_obstacle(
@@ -1147,6 +1609,18 @@ class Navigation:
         self.last_command = "BACKWARD"
 
         try:
+
+            if self.is_cancelled(cancelled):
+
+                self.last_result = CANCELLED
+
+                return False
+
+            if not robot.sensors_available():
+
+                self.last_result = "SENSOR_ERROR"
+
+                return False
 
             if robot.has_rear_obstacle():
 
@@ -1169,23 +1643,37 @@ class Navigation:
                 robot.get_motion_result()
             )
 
-            # 后退距离没有经过精确测量
-            # 不直接修改地图坐标
-
             self.invalidate_position(
                 fog_map,
                 source="RETREAT"
             )
 
+            fog_map.clear_planned_path()
+
             if not success:
 
                 return False
 
-            print("Recuo concluído.")
+            print(
+                "Recuo concluído."
+            )
 
             self.state = RELOCALIZING
 
             return True
+
+        except Exception:
+
+            self.invalidate_position(
+                fog_map,
+                source="RETREAT_ERROR"
+            )
+
+            fog_map.clear_planned_path()
+
+            self.state = ERROR
+
+            raise
 
         finally:
 
@@ -1193,7 +1681,7 @@ class Navigation:
 
 
     # ==========================
-    # 推完箱子后脱离箱子
+    # 推箱子完成后后退
     # ==========================
 
     async def retreat_after_push(
@@ -1216,7 +1704,9 @@ class Navigation:
 
         if not fog_map.has_key:
 
-            print("A chave ainda não foi obtida.")
+            print(
+                "A chave ainda não foi obtida."
+            )
 
             return False
 
@@ -1237,7 +1727,7 @@ class Navigation:
 
 
     # ==========================
-    # 推完箱子后寻找绕行通道
+    # 开始绕开箱子
     # ==========================
 
     async def begin_box_bypass(
@@ -1257,9 +1747,6 @@ class Navigation:
         if not fog_map.has_key:
 
             return False
-
-        # 这里只负责脱离箱子并转向
-        # 完整绕行路线由上层任务决定
 
         success = await self.retreat_after_push(
             client,
@@ -1299,7 +1786,7 @@ class Navigation:
 
 
     # ==========================
-    # 通过已确认的位置重新定位
+    # 使用二维码纠正位置
     # ==========================
 
     def correct_position(
@@ -1341,6 +1828,8 @@ class Navigation:
 
         self.state = IDLE
 
+        self.clear_segment()
+
         fog_map.estimated_path.clear()
 
         fog_map.clear_planned_path()
@@ -1357,7 +1846,7 @@ class Navigation:
 
 
     # ==========================
-    # 处理二维码后的导航状态同步
+    # 根据二维码同步导航状态
     # ==========================
 
     def sync_from_qr(
@@ -1365,9 +1854,6 @@ class Navigation:
         fog_map,
         qr_id
     ):
-
-        # 上层程序需要先成功调用
-        # fog_map.process_qr(qr_id)
 
         if fog_map.last_qr != qr_id:
 
@@ -1377,7 +1863,7 @@ class Navigation:
 
             return False
 
-        # 箱子移动后不能使用箱子原始坐标定位
+        # 箱子移动后不能使用原始箱子位置定位
 
         if (
             fog_map.box_moved
@@ -1398,7 +1884,7 @@ class Navigation:
 
 
     # ==========================
-    # 同步推动箱子后的估计位置
+    # 推箱子后的定位同步
     # ==========================
 
     def sync_after_push(self, fog_map):
@@ -1413,9 +1899,6 @@ class Navigation:
 
         self.heading = fog_map.heading
 
-        # 推动过程中假设保持原方向
-        # 但实际方向仍可能存在误差
-
         self.heading_valid = True
 
         self.position_valid = False
@@ -1426,9 +1909,13 @@ class Navigation:
 
         self.state = RELOCALIZING
 
+        self.clear_segment()
+
         fog_map.invalidate_position(
             source="AFTER_PUSH"
         )
+
+        fog_map.clear_planned_path()
 
         print(
             "Posição após o movimento "
@@ -1449,8 +1936,8 @@ class Navigation:
         confirmed=False
     ):
 
-        # 只有确认障碍物实际占据目标格子
-        # 才将其写入动态障碍物地图
+        # 只有确认位置时才登记地图障碍物
+        # 避免错误地封锁可通行区域
 
         if (
             target is not None
@@ -1475,7 +1962,7 @@ class Navigation:
 
 
     # ==========================
-    # 标记位置完全不确定
+    # 将当前位置标记为未知
     # ==========================
 
     def invalidate_position(
@@ -1496,9 +1983,11 @@ class Navigation:
                 source=source
             )
 
+            fog_map.clear_planned_path()
+
 
     # ==========================
-    # 标记朝向不确定
+    # 将当前方向标记为未知
     # ==========================
 
     def invalidate_heading(
@@ -1515,7 +2004,7 @@ class Navigation:
 
 
     # ==========================
-    # 获取机器人方向名称
+    # 获取当前方向
     # ==========================
 
     def get_heading(self):
@@ -1528,10 +2017,6 @@ class Navigation:
             self.heading
         ]
 
-
-    # ==========================
-    # 获取机器人方向编号
-    # ==========================
 
     def get_heading_value(self):
 
@@ -1548,7 +2033,7 @@ class Navigation:
 
 
     # ==========================
-    # 判断是否需要重新定位
+    # 检查是否需要重新定位
     # ==========================
 
     def needs_relocalization(self):
@@ -1562,6 +2047,51 @@ class Navigation:
 
 
     # ==========================
+    # 获取连续路径执行结果
+    # ==========================
+
+    def get_last_segment(self):
+
+        return list(
+            self.last_segment
+        )
+
+
+    def get_last_segment_steps(self):
+
+        return self.last_segment_steps
+
+
+    def get_segment_status(self):
+
+        return {
+            "segment": list(
+                self.last_segment
+            ),
+
+            "steps": (
+                self.last_segment_steps
+            ),
+
+            "completed_segments": (
+                self.completed_segments
+            ),
+
+            "failed_segments": (
+                self.failed_segments
+            ),
+
+            "remaining_estimated_steps": (
+                self.get_remaining_estimated_steps()
+            ),
+
+            "max_segment_steps": (
+                self.get_max_segment_steps()
+            )
+        }
+
+
+    # ==========================
     # 获取导航状态
     # ==========================
 
@@ -1570,17 +2100,13 @@ class Navigation:
         return self.state
 
 
-    # ==========================
-    # 获取最近运动结果
-    # ==========================
-
     def get_last_result(self):
 
         return self.last_result
 
 
     # ==========================
-    # 获取导航统计信息
+    # 获取完整导航信息
     # ==========================
 
     def get_status(self):
@@ -1596,7 +2122,9 @@ class Navigation:
 
             "position_valid": self.position_valid,
 
-            "position_status": self.position_status,
+            "position_status": (
+                self.position_status
+            ),
 
             "last_command": self.last_command,
 
@@ -1616,16 +2144,22 @@ class Navigation:
 
             "needs_relocalization": (
                 self.needs_relocalization()
+            ),
+
+            "segment": (
+                self.get_segment_status()
             )
         }
 
 
     # ==========================
-    # 重置导航状态
+    # 重置导航系统
     # ==========================
 
     def reset(self, heading=NORTH):
 
         self.__init__(heading)
 
-        print("Navegação reiniciada.")
+        print(
+            "Navegação reiniciada."
+        )

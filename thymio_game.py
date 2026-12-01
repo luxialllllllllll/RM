@@ -1,4 +1,3 @@
-
 from time import monotonic
 import traceback
 
@@ -48,11 +47,20 @@ LOOP_INTERVAL = 0.05
 
 STOP_TIME = 0.3
 
-SCAN_TIMEOUT = 5.0
+# 二维码扫描参数
+
+SCAN_TIMEOUT = 8.0
 SCAN_INTERVAL = 0.2
 QR_CONFIRMATIONS = 2
 
-QR_SCAN_AREA_RATIO = 0.01
+# 停车后等待摄像头对焦
+
+QR_FOCUS_WAIT = 1.0
+
+# 不额外限制二维码面积
+# 通过红外传感器判断扫描距离
+
+QR_SCAN_AREA_RATIO = 0.0
 
 MAX_FORWARD_TIME = 15.0
 MAX_FORWARD_ATTEMPTS = 3
@@ -70,9 +78,11 @@ AFTER_PUSH_RETREAT_TIME = 0.5
 EXIT_FORWARD_TIME = 2.0
 
 # 使用计时方式模拟机关触发
+
 SIMULATE_MECHANISM = True
 
 # 使用计时方式模拟驶出出口
+
 SIMULATE_EXIT = True
 
 
@@ -125,7 +135,6 @@ class ThymioGame:
     def __init__(self, client, node):
 
         self.client = client
-
         self.robot = Robot(node)
 
         self.camera = None
@@ -221,7 +230,6 @@ class ThymioGame:
         print("A inicializar sistema...")
 
         await self.robot.stop()
-
         await self.robot.init_sensors()
 
         if not self.robot.sensors_available():
@@ -231,7 +239,6 @@ class ThymioGame:
             )
 
         self.camera = Camera()
-
         self.ui = GameUI()
 
         # 使用实体机器人模式
@@ -264,11 +271,9 @@ class ThymioGame:
     def handle_events(self):
 
         if not self.running:
-
             return False
 
         if self.ui is None:
-
             return True
 
         if not self.ui.handle_events():
@@ -287,17 +292,14 @@ class ThymioGame:
     def cancelled(self):
 
         if not self.handle_events():
-
             return True
 
         if self.error:
-
             return True
 
         if self.ui is not None:
 
             if self.ui.is_paused():
-
                 return True
 
         return False
@@ -310,7 +312,6 @@ class ThymioGame:
     def update_camera(self):
 
         if self.camera is None:
-
             return None
 
         self.frame = self.camera.read()
@@ -325,7 +326,6 @@ class ThymioGame:
     def get_qr_area(self, detection):
 
         if detection is None:
-
             return 0.0
 
         return float(
@@ -368,7 +368,6 @@ class ThymioGame:
     def render(self):
 
         if self.ui is None:
-
             return
 
         frame = self.frame
@@ -407,15 +406,28 @@ class ThymioGame:
     # ==========================
     # 运动过程中的界面更新
     # ==========================
-
     def motion_update(self, *args, **kwargs):
 
         # 移动期间不识别二维码
-        # 避免摄像头读取阻塞运动控制
 
         self.detection = None
 
-        self.render()
+        now = monotonic()
+
+        # 限制界面刷新频率
+        # 不影响底层传感器检测
+
+        last_update = getattr(
+            self,
+            "_last_motion_render",
+            0.0
+        )
+
+        if now - last_update >= 0.15:
+
+            self._last_motion_render = now
+
+            self.render()
 
 
     # ==========================
@@ -489,7 +501,6 @@ class ThymioGame:
         if self.ui is not None:
 
             self.ui.set_message(message)
-
             self.ui.show_event("BLOCKED")
 
         self.render()
@@ -506,11 +517,7 @@ class ThymioGame:
         self.clear_path()
 
         if not self.running:
-
             return False
-
-        # 暂停导致运动中断时
-        # 不直接恢复旧的运动指令
 
         if self.ui is not None and self.ui.is_paused():
 
@@ -536,9 +543,6 @@ class ThymioGame:
     # ==========================
 
     def update_path(self):
-
-        # 没有可靠的导航参考时
-        # 不使用旧坐标重新计算路径
 
         if not self.navigation.can_navigate():
 
@@ -584,13 +588,11 @@ class ThymioGame:
     def get_path_direction(self, path):
 
         if not path or len(path) < 2:
-
             return None
 
         current = self.fog_map.robot_position
 
         if path[0] != current:
-
             return None
 
         target = path[1]
@@ -599,6 +601,39 @@ class ThymioGame:
             current,
             target
         )
+
+
+    # ==========================
+    # 等待摄像头稳定及对焦
+    # ==========================
+
+    async def wait_camera_focus(self):
+
+        print(
+            "A aguardar estabilização "
+            "e focagem da imagem..."
+        )
+
+        start = monotonic()
+
+        while monotonic() - start < QR_FOCUS_WAIT:
+
+            if self.cancelled():
+                return False
+
+            if not self.robot.sensors_available():
+                return False
+
+            await self.robot.stop()
+
+            self.update_camera()
+            self.render()
+
+            await self.client.sleep(
+                LOOP_INTERVAL
+            )
+
+        return True
 
 
     # ==========================
@@ -613,14 +648,34 @@ class ThymioGame:
 
         await self.robot.stop()
 
-        # 检查传感器状态
+        # 检查扫码参数
+
+        if timeout <= 0:
+
+            raise ValueError(
+                "Tempo de leitura inválido."
+            )
+
+        if expected is not None:
+
+            if not self.is_valid_qr(expected):
+
+                raise ValueError(
+                    f"Código desconhecido: {expected}"
+                )
+
+        # 检查传感器
 
         if not self.robot.sensors_available():
 
+            print(
+                "Sensores indisponíveis "
+                "durante a leitura."
+            )
+
             return None
 
-        # 必须接近墙面或箱子
-        # 才允许扫描二维码
+        # 保留近距离扫码限制
 
         if not self.robot.is_close_to_wall():
 
@@ -632,126 +687,280 @@ class ThymioGame:
             return None
 
         self.state = "SCANNING"
-
         self.detection = None
 
+        # 清除上一次扫码确认记录
+
+        self.camera.reset_confirmation()
+
         print("Robô parado.")
-        print("A procurar código QR...")
 
-        await self.client.sleep(STOP_TIME)
+        if expected is not None:
 
-        start = monotonic()
-
-        previous_id = None
-        confirmations = 0
-
-        while monotonic() - start < timeout:
-
-            if self.cancelled():
-
-                return None
-
-            # 扫描过程中始终保持停车
-
-            await self.robot.stop()
-
-            if not self.robot.sensors_available():
-
-                return None
-
-            self.update_camera()
-
-            if self.frame is None:
-
-                previous_id = None
-                confirmations = 0
-
-                await self.client.sleep(
-                    SCAN_INTERVAL
-                )
-
-                continue
-
-            detection = self.camera.detect_qr(
-                self.frame
+            print(
+                f"Código esperado: {expected}"
             )
 
-            self.detection = detection
+        # 等待摄像头稳定
 
-            self.render()
+        try:
 
-            if detection is None:
+            success = await self.wait_camera_focus()
 
-                previous_id = None
-                confirmations = 0
+            if not success:
+                return None
 
-                await self.client.sleep(
-                    SCAN_INTERVAL
-                )
+            # 记录等待对焦结束时的画面编号
+            # 只识别之后接收到的新画面
 
-                continue
-
-            qr_id = detection.get("id")
-
-            area = self.get_qr_area(detection)
-
-            valid = (
-                self.is_valid_qr(qr_id)
-                and self.robot.sensors_available()
-                and self.robot.is_close_to_wall()
+            initial_frame_id = (
+                self.camera.get_frame_id()
             )
 
-            # 机关任务只接受当前目标二维码
+            last_processed_frame_id = (
+                initial_frame_id
+            )
 
-            if expected is not None:
+            start = monotonic()
 
-                valid = (
-                    valid
-                    and qr_id == expected
+            processed_frames = 0
+            detected_frames = 0
+
+            print("A procurar código QR...")
+
+            print(
+                f"Tempo de leitura: "
+                f"{timeout:.1f} segundos."
+            )
+
+            while monotonic() - start < timeout:
+
+                # 检查退出和暂停操作
+
+                if self.cancelled():
+                    return None
+
+                # 扫描过程中始终保持停车
+
+                await self.robot.stop()
+
+                if not self.robot.sensors_available():
+
+                    print(
+                        "Sensores indisponíveis."
+                    )
+
+                    return None
+
+                # 防止机器人离开有效扫码区域
+
+                if not self.robot.is_close_to_wall():
+
+                    print(
+                        "Condição de proximidade perdida."
+                    )
+
+                    return None
+
+                # 获取最新画面和画面编号
+
+                frame, frame_id = (
+                    self.camera.read_with_id()
                 )
 
-            if not valid:
+                if frame is None or frame_id is None:
 
-                previous_id = None
-                confirmations = 0
+                    self.detection = None
+
+                    self.render()
+
+                    await self.client.sleep(
+                        SCAN_INTERVAL
+                    )
+
+                    continue
+
+                self.frame = frame
+
+                # 不重复识别同一张画面
+
+                if frame_id <= last_processed_frame_id:
+
+                    self.render()
+
+                    await self.client.sleep(
+                        SCAN_INTERVAL
+                    )
+
+                    continue
+
+                last_processed_frame_id = frame_id
+
+                processed_frames += 1
+
+                # 调用新版摄像头增强识别
+                # 机关阶段直接过滤指定二维码
+
+                detection = self.camera.detect_qr(
+                    frame,
+                    expected=expected,
+                    min_area_ratio=QR_SCAN_AREA_RATIO
+                )
+
+                # 图像处理完成后再次检查取消操作
+
+                if self.cancelled():
+                    return None
+
+                if (
+                    not self.robot.sensors_available()
+                    or not self.robot.is_close_to_wall()
+                ):
+
+                    return None
+
+                # 检查识别结果
+
+                if detection is not None:
+
+                    qr_id = detection.get("id")
+
+                    valid = self.is_valid_qr(qr_id)
+
+                    if expected is not None:
+
+                        valid = (
+                            valid
+                            and qr_id == expected
+                        )
+
+                    if not valid:
+
+                        detection = None
+
+                self.detection = detection
+
+                # 实时更新界面
+
+                self.render()
+
+                if detection is not None:
+
+                    detected_frames += 1
+
+                # 使用摄像头模块确认不同画面
+                # 避免同一帧被重复计算
+
+                confirmed = (
+                    self.camera.confirm_detection(
+                        detection,
+                        frame_id=frame_id,
+                        required=QR_CONFIRMATIONS
+                    )
+                )
+
+                if detection is not None:
+
+                    print(
+                        f"QR detetado: "
+                        f"{detection['id']}"
+                    )
+
+                    print(
+                        f"Confirmações: "
+                        f"{self.camera.get_confirmation_count()}"
+                        f"/{QR_CONFIRMATIONS}"
+                    )
+
+                if confirmed is not None:
+
+                    self.detection = confirmed
+
+                    print("============================")
+
+                    print(
+                        f"Código QR confirmado: "
+                        f"{confirmed['id']}"
+                    )
+
+                    print(
+                        f"Método de leitura: "
+                        f"{confirmed.get('method', '-')}"
+                    )
+
+                    print(
+                        f"Área relativa: "
+                        f"{self.get_qr_area(confirmed):.1%}"
+                    )
+
+                    print(
+                        f"Nitidez: "
+                        f"{self.camera.get_sharpness(frame):.1f}"
+                    )
+
+                    print(
+                        f"Imagens processadas: "
+                        f"{processed_frames}"
+                    )
+
+                    print("============================")
+
+                    self.render()
+
+                    return confirmed
 
                 await self.client.sleep(
                     SCAN_INTERVAL
                 )
 
-                continue
+            # 扫描超时诊断信息
 
-            # 连续两次识别同一个二维码
+            print("============================")
+            print("Nenhum código QR confirmado.")
 
-            if qr_id == previous_id:
+            print(
+                f"Imagens processadas: "
+                f"{processed_frames}"
+            )
 
-                confirmations += 1
+            print(
+                f"Imagens com QR válido: "
+                f"{detected_frames}"
+            )
+
+            frame = self.camera.read()
+
+            if frame is not None:
+
+                sharpness = (
+                    self.camera.get_sharpness(frame)
+                )
+
+                print(
+                    f"Índice de nitidez: "
+                    f"{sharpness:.1f}"
+                )
 
             else:
 
-                previous_id = qr_id
-
-                confirmations = 1
-
-            if confirmations >= QR_CONFIRMATIONS:
-
                 print(
-                    f"Código QR confirmado: {qr_id}"
+                    "Imagem da câmara indisponível."
                 )
 
-                print(
-                    f"Área relativa: {area:.1%}"
-                )
+            print("============================")
 
-                return detection
+            self.detection = None
 
-            await self.client.sleep(
-                SCAN_INTERVAL
-            )
+            self.render()
 
-        print("Nenhum código QR encontrado.")
+            return None
 
-        return None
+        finally:
+
+            # 无论识别成功、失败还是取消
+            # 都保证机器人保持停车
+
+            await self.robot.stop()
 
 
     # ==========================
@@ -774,9 +983,6 @@ class ThymioGame:
     async def localize_from_qr(self, qr_id):
 
         await self.robot.stop()
-
-        # 箱子移动后不能使用箱子二维码
-        # 作为固定位置参考
 
         if (
             self.fog_map.box_moved
@@ -833,11 +1039,8 @@ class ThymioGame:
         self.last_detection_id = qr_id
 
         self.first_qr_found = True
-
         self.initial_straight = False
-
         self.relocalizing = False
-
         self.no_qr_attempts = 0
 
         self.clear_path()
@@ -886,7 +1089,6 @@ class ThymioGame:
         self.initial_straight = False
 
         self.state = "TURNING"
-
         self.detection = None
 
         print(f"Rotação: {direction}")
@@ -907,9 +1109,7 @@ class ThymioGame:
             )
 
         self.update_after_turn()
-
         self.update_camera()
-
         self.render()
 
         return True
@@ -926,7 +1126,6 @@ class ThymioGame:
         self.initial_straight = False
 
         self.state = "TURNING"
-
         self.detection = None
 
         success = await self.navigation.execute_uturn(
@@ -944,9 +1143,7 @@ class ThymioGame:
             )
 
         self.update_after_turn()
-
         self.update_camera()
-
         self.render()
 
         return True
@@ -963,7 +1160,6 @@ class ThymioGame:
         self.initial_straight = False
 
         self.state = "TURNING"
-
         self.detection = None
 
         success = await self.navigation.face_direction(
@@ -982,9 +1178,7 @@ class ThymioGame:
             )
 
         self.update_after_turn()
-
         self.update_camera()
-
         self.render()
 
         return True
@@ -999,10 +1193,7 @@ class ThymioGame:
         self.state = "MOVING"
 
         self.detection = None
-
         self.stop_reason = None
-
-        # 朝向失效时禁止继续盲目前进
 
         if not self.navigation.heading_valid:
 
@@ -1025,8 +1216,6 @@ class ThymioGame:
                 await self.robot.stop()
 
                 return BLOCKED
-
-            # 已经接近墙面时不再前进
 
             if self.robot.is_close_to_wall():
 
@@ -1053,12 +1242,9 @@ class ThymioGame:
 
             self.stop_reason = result
 
-            # 停车后更新摄像头
-
             await self.robot.stop()
 
             self.update_camera()
-
             self.render()
 
             if result == OBSTACLE:
@@ -1106,7 +1292,6 @@ class ThymioGame:
         self.state = "TURNING"
 
         if not self.robot.sensors_available():
-
             return False
 
         if not self.navigation.heading_valid:
@@ -1130,7 +1315,6 @@ class ThymioGame:
             )
 
             if not success:
-
                 return False
 
             if (
@@ -1140,7 +1324,6 @@ class ThymioGame:
 
                 return True
 
-        # 规划方向无法通行时
         # 执行有限次数的局部探索
 
         for attempt in range(
@@ -1148,11 +1331,9 @@ class ThymioGame:
         ):
 
             if self.cancelled():
-
                 return False
 
             if not self.robot.sensors_available():
-
                 return False
 
             print(
@@ -1165,7 +1346,6 @@ class ThymioGame:
             )
 
             if not success:
-
                 return False
 
             if (
@@ -1193,18 +1373,26 @@ class ThymioGame:
     async def execute_planned_path(self, path):
 
         if not path or len(path) < 2:
-
             return False
 
         if not self.navigation.can_navigate():
 
             self.clear_path()
 
+            self.relocalizing = True
+
+            self.state = "RELOCALIZING"
+
             return False
 
         current = tuple(
             self.fog_map.robot_position
         )
+
+        path = [
+            tuple(position)
+            for position in path
+        ]
 
         if current not in path:
 
@@ -1220,58 +1408,147 @@ class ThymioGame:
 
             return False
 
-        target = tuple(remaining[1])
+        # 获取连续同方向的路径
 
-        if not self.path_planner.is_walkable(target):
+        segment = self.navigation.get_straight_segment(
+            self.fog_map,
+            remaining
+        )
+
+        if len(segment) < 2:
 
             self.clear_path()
 
+            self.state = "REPLANNING"
+
             return False
+
+        # 检查连续路径是否可通行
+
+        for target in segment[1:]:
+
+            if not self.path_planner.is_walkable(target):
+
+                self.clear_path()
+
+                self.state = "REPLANNING"
+
+                return False
+
+        self.planned_path = remaining.copy()
 
         self.fog_map.set_planned_path(
             remaining
         )
 
+        self.state = "MOVING"
+
         self.render()
 
-        # 执行一个地图单位的移动
+        print(
+            f"Segmento contínuo: {segment}"
+        )
 
-        success = await self.navigation.execute_step(
+        print(
+            f"Número de células: {len(segment) - 1}"
+        )
+
+        # 连续执行多个格子
+        # 不在每个格子之间停车
+
+        success = await self.navigation.execute_segment(
             self.client,
             self.robot,
             self.fog_map,
-            target,
+            segment,
             cancelled=self.cancelled,
             on_update=self.motion_update
         )
 
-        await self.robot.stop()
-
         if success:
+
+            moved = (
+                self.navigation.get_last_segment_steps()
+            )
 
             position = tuple(
                 self.fog_map.robot_position
             )
 
-            if position == target:
+            if (
+                moved <= 0
+                or moved >= len(remaining)
+                or position != remaining[moved]
+            ):
 
-                self.fog_map.set_planned_path(
-                    remaining[1:]
+                self.navigation.invalidate_position(
+                    self.fog_map,
+                    source="SEGMENT_POSITION_MISMATCH"
                 )
 
-                self.planned_path = remaining[1:]
+                self.clear_path()
 
-            else:
+                self.relocalizing = True
+
+                self.state = "RELOCALIZING"
+
+                return False
+
+            # 更新剩余路径
+
+            self.planned_path = remaining[moved:]
+
+            self.fog_map.set_planned_path(
+                self.planned_path
+            )
+
+            print(
+                f"Células percorridas: {moved}"
+            )
+
+            print(
+                f"Posição estimada: {position}"
+            )
+
+            print(
+                f"Caminho restante: {self.planned_path}"
+            )
+
+            # 达到估计定位上限后重新定位
+
+            if self.navigation.needs_relocalization():
 
                 self.clear_path()
+
+                self.relocalizing = True
+
+                self.state = "RELOCALIZING"
+
+                print(
+                    "Limite de navegação estimada atingido."
+                )
 
         else:
 
             self.clear_path()
 
-            # 转向保护或运动中断可能使定位失效
+            self.stop_reason = (
+                self.navigation.get_last_result()
+            )
 
-            if not self.navigation.can_navigate():
+            # 连续移动中途遇到障碍物
+
+            if self.stop_reason == OBSTACLE:
+
+                self.relocalizing = True
+
+                self.state = "RELOCALIZING"
+
+                print(
+                    "Obstáculo encontrado durante o percurso."
+                )
+
+            elif self.navigation.needs_relocalization():
 
                 self.relocalizing = True
 
@@ -1292,7 +1569,6 @@ class ThymioGame:
 
         return success
 
-
     # ==========================
     # 沿当前方向寻找二维码
     # ==========================
@@ -1304,7 +1580,6 @@ class ThymioGame:
         self.clear_path()
 
         if self.cancelled():
-
             return False
 
         if not self.robot.sensors_available():
@@ -1324,15 +1599,12 @@ class ThymioGame:
             return False
 
         self.relocalizing = True
-
         self.state = "RELOCALIZING"
 
         print(
             "A procurar um código QR "
             "para recuperar a localização."
         )
-
-        # 沿转向后的方向前进
 
         result = await self.advance_to_obstacle()
 
@@ -1349,11 +1621,7 @@ class ThymioGame:
             return True
 
         if result == CANCELLED:
-
             return False
-
-        # 没有找到墙面时
-        # 尝试其他方向
 
         if result in (BLOCKED, TIMEOUT):
 
@@ -1389,14 +1657,11 @@ class ThymioGame:
             self.fog_map.unlocked_regions
         )
 
-        # 二维码定位和随机区域解锁
-
         success = await self.localize_from_qr(
             qr_id
         )
 
         if not success:
-
             return False
 
         visits = self.register_qr_visit(
@@ -1446,10 +1711,7 @@ class ThymioGame:
         self.exploration.current_frontier = None
 
         self.no_qr_attempts = 0
-
         self.state = "EXPLORING"
-
-        # 显示二维码线索
 
         self.ui.show_clue(qr_id)
 
@@ -1474,11 +1736,7 @@ class ThymioGame:
                 )
 
                 if not success:
-
                     return False
-
-                # 如果前方仍然有障碍物
-                # 不直接结束游戏
 
                 if self.robot.has_obstacle():
 
@@ -1494,18 +1752,13 @@ class ThymioGame:
                     )
 
                     if not success:
-
                         return False
-
-                # 转向后定位失效
-                # 不继续执行旧的A*路径
 
                 if not self.navigation.can_navigate():
 
                     self.clear_path()
 
                     self.relocalizing = True
-
                     self.state = "RELOCALIZING"
 
                     self.detection = None
@@ -1515,19 +1768,15 @@ class ThymioGame:
                     return True
 
             self.detection = None
-
             self.state = "EXPLORING"
 
             self.render()
 
             return True
 
-        # 没有已知路径时
-        # 使用二维码提供的方向线索
+        # 没有已知路径时使用方向线索
 
         preferred = get_direction(qr_id)
-
-        # 重复访问时不再一直使用同一个提示
 
         if visits >= 3:
 
@@ -1538,7 +1787,6 @@ class ThymioGame:
         )
 
         if not success:
-
             return False
 
         self.state = (
@@ -1563,7 +1811,6 @@ class ThymioGame:
         await self.robot.stop()
 
         if self.fog_map.has_key:
-
             return True
 
         success = await self.localize_from_qr(
@@ -1577,9 +1824,7 @@ class ThymioGame:
             )
 
         self.puzzle_active = True
-
         self.puzzle_index = 1
-
         self.puzzle_attempts = 0
 
         self.puzzle.scan("QR13")
@@ -1647,7 +1892,6 @@ class ThymioGame:
         qr_id = detection.get("id")
 
         if not self.puzzle_active:
-
             return False
 
         if qr_id != self.expected_qr:
@@ -1682,7 +1926,6 @@ class ThymioGame:
         )
 
         if not success:
-
             return False
 
         self.puzzle.scan(qr_id)
@@ -1694,7 +1937,6 @@ class ThymioGame:
             )
 
         self.puzzle_index += 1
-
         self.puzzle_attempts = 0
 
         self.ui.show_clue(qr_id)
@@ -1735,8 +1977,6 @@ class ThymioGame:
 
             next_qr = None
 
-        # 按二维码指定方向转向
-
         direction = PUZZLE_TURNS.get(
             qr_id
         )
@@ -1762,14 +2002,10 @@ class ThymioGame:
 
             self.update_after_turn()
 
-        # 更新下一个机关状态
-
         self.state = PUZZLE_STATES.get(
             next_qr,
             "MECHANISM"
         )
-
-        # 更新地图上的目标位置
 
         if next_qr in QR_STOP_POSITIONS:
 
@@ -1789,11 +2025,9 @@ class ThymioGame:
     async def puzzle_step(self):
 
         if not self.puzzle_active:
-
             return
 
         if self.expected_qr is None:
-
             return
 
         self.state = PUZZLE_STATES.get(
@@ -1868,11 +2102,9 @@ class ThymioGame:
     def is_box_aligned(self, detection):
 
         if detection is None:
-
             return False
 
         if detection.get("id") != "BOX_left":
-
             return False
 
         error_x = abs(
@@ -1954,17 +2186,14 @@ class ThymioGame:
         await self.robot.stop()
 
         if self.push_started:
-
             return False
 
         if self.fog_map.has_key:
-
             return False
 
         self.state = "PUSHING"
 
         self.push_started = True
-
         self.push_finished = False
 
         self.detection = None
@@ -2022,9 +2251,6 @@ class ThymioGame:
         print(
             "Movimento da caixa concluído."
         )
-
-        # 目前没有真实机关触发传感器
-        # 使用计时完成作为模拟条件
 
         if not SIMULATE_MECHANISM:
 
@@ -2090,7 +2316,6 @@ class ThymioGame:
         self.puzzle.begin_retreat()
 
         self.puzzle_active = False
-
         self.relocalizing = True
 
         self.clear_path()
@@ -2134,7 +2359,6 @@ class ThymioGame:
         await self.robot.stop()
 
         if not self.fog_map.has_key:
-
             return False
 
         self.state = "RETREAT"
@@ -2144,8 +2368,6 @@ class ThymioGame:
         print(
             "A recuar para contornar a caixa."
         )
-
-        # 后退时检查后方传感器
 
         success = (
             await self.navigation.retreat_after_push(
@@ -2172,7 +2394,6 @@ class ThymioGame:
         )
 
         if not success:
-
             return False
 
         self.state = "REPLANNING"
@@ -2185,8 +2406,7 @@ class ThymioGame:
             "REPLANNING"
         )
 
-        # 重新寻找QR16
-        # 恢复可靠的位置参考
+        # 重新寻找QR16恢复定位
 
         result = await self.advance_to_obstacle()
 
@@ -2223,7 +2443,6 @@ class ThymioGame:
             return False
 
         # QR16在出口阶段只用于定位
-        # 不再执行机关阶段的右转指令
 
         self.puzzle.state = "RELOCALIZING"
 
@@ -2256,16 +2475,11 @@ class ThymioGame:
             "FINDING_EXIT"
         )
 
-        # 优先使用A*计算出口方向
-
         path = self.plan_exit_path()
 
         preferred = self.get_path_direction(
             path
         )
-
-        # 已知地图不足时
-        # 优先朝东寻找出口区域
 
         if preferred is None:
 
@@ -2276,7 +2490,6 @@ class ThymioGame:
         )
 
         if not success:
-
             return False
 
         self.detection = None
@@ -2310,8 +2523,6 @@ class ThymioGame:
             self.navigation.get_heading_value()
         )
 
-        # 优先计算已知地图中的最短路径
-
         path = self.path_planner.find_path(
             start,
             target,
@@ -2332,9 +2543,6 @@ class ThymioGame:
 
             return path
 
-        # 出口路径尚未完全解锁时
-        # 使用Frontier探索已知区域边界
-
         print(
             "Caminho incompleto. "
             "A utilizar Frontier."
@@ -2354,7 +2562,6 @@ class ThymioGame:
         )
 
         if not success:
-
             return False
 
         self.ui.show_clue("QR18")
@@ -2407,11 +2614,7 @@ class ThymioGame:
             return
 
         if self.cancelled():
-
             return
-
-        # 只有前方没有近距离障碍物
-        # 且导航参考有效时才执行网格规划
 
         if (
             not self.robot.is_close_to_wall()
@@ -2429,7 +2632,6 @@ class ThymioGame:
                 )
 
                 if success:
-
                     return
 
                 if self.cancelled():
@@ -2441,9 +2643,6 @@ class ThymioGame:
                     return
 
                 self.clear_path()
-
-        # 网格导航失败或定位不可靠时
-        # 重新寻找实体墙面和二维码
 
         result = await self.advance_to_obstacle()
 
@@ -2479,6 +2678,8 @@ class ThymioGame:
             )
 
             return
+
+        # 出口阶段允许读取其他定位二维码
 
         detection = await self.scan_near_qr()
 
@@ -2521,15 +2722,11 @@ class ThymioGame:
 
             return
 
-        # QR15负责验证钥匙
-
         if qr_id == "QR15":
 
             await self.process_exit()
 
             return
-
-        # QR18提供出口方向提示
 
         if qr_id == "QR18":
 
@@ -2537,8 +2734,7 @@ class ThymioGame:
 
             return
 
-        # 箱子已经移动
-        # 箱子二维码不能再作为固定坐标
+        # 箱子移动后不能使用箱子二维码定位
 
         if qr_id in (
             "BOX_left",
@@ -2548,9 +2744,6 @@ class ThymioGame:
             await self.find_free_direction()
 
             return
-
-        # 其他二维码只用于重新定位
-        # 不重新启动机关任务
 
         success = await self.localize_from_qr(
             qr_id
@@ -2578,9 +2771,6 @@ class ThymioGame:
 
         if preferred is None:
 
-            # QR16重新定位后朝南
-            # 左转对应东方出口区域
-
             if qr_id == "QR16":
 
                 preferred = "EAST"
@@ -2592,8 +2782,6 @@ class ThymioGame:
             elif qr_id in NORMAL_QRS:
 
                 preferred = get_direction(qr_id)
-
-        # 避免重复使用同一个方向线索
 
         if visits >= 3:
 
@@ -2655,7 +2843,6 @@ class ThymioGame:
         self.set_expected_qr(None)
 
         print("Chave validada.")
-
         print("Saída desbloqueada!")
 
         self.show_event(
@@ -2670,7 +2857,6 @@ class ThymioGame:
         )
 
         if not success:
-
             return False
 
         return await self.leave_maze()
@@ -2685,11 +2871,9 @@ class ThymioGame:
         await self.robot.stop()
 
         if not self.fog_map.has_key:
-
             return False
 
         if not self.fog_map.is_exit_authorized():
-
             return False
 
         if not self.navigation.heading_valid:
@@ -2724,9 +2908,6 @@ class ThymioGame:
 
             return False
 
-        # 出口没有墙面作为停止条件
-        # 暂时使用有限时间前进
-
         success = await self.robot.timed_move(
             self.client,
             100,
@@ -2747,9 +2928,6 @@ class ThymioGame:
             )
 
             return False
-
-        # 实体出口尚未配置检测传感器
-        # 因此这里只能记录模拟完成状态
 
         if not SIMULATE_EXIT:
 
@@ -2785,20 +2963,14 @@ class ThymioGame:
         await self.robot.stop()
 
         if not self.fog_map.has_key:
-
             return False
 
         if not self.fog_map.is_exit_authorized():
-
             return False
-
-        # 游戏层面的模拟完成
-        # 不伪造实体出口确认结果
 
         if self.exit_simulated:
 
             self.finished = True
-
             self.state = "FINISHED"
 
             self.clear_path()
@@ -2833,11 +3005,9 @@ class ThymioGame:
             )
 
             if not success:
-
                 return False
 
             self.finished = True
-
             self.state = "FINISHED"
 
             self.show_event(
@@ -2883,7 +3053,6 @@ class ThymioGame:
             )
 
             if not success:
-
                 return False
 
             self.show_event(
@@ -2912,7 +3081,6 @@ class ThymioGame:
         )
 
         if not success:
-
             return False
 
         path = self.update_path()
@@ -2965,7 +3133,6 @@ class ThymioGame:
         detection = await self.scan_near_qr()
 
         if self.cancelled():
-
             return False
 
         if detection is None:
@@ -3027,9 +3194,7 @@ class ThymioGame:
 
             return
 
-        # ==========================
         # 优先处理近距离墙面
-        # ==========================
 
         if self.robot.is_close_to_wall():
 
@@ -3037,9 +3202,7 @@ class ThymioGame:
 
             return
 
-        # ==========================
         # 处理转向后的定位失效
-        # ==========================
 
         if (
             self.first_qr_found
@@ -3060,18 +3223,13 @@ class ThymioGame:
 
                 return
 
-            # 到达墙面后立即扫描
-            # 不继续执行旧路径
-
             if self.robot.is_close_to_wall():
 
                 await self.scan_exploration_wall()
 
             return
 
-        # ==========================
         # 已知地图路径规划
-        # ==========================
 
         if (
             self.first_qr_found
@@ -3089,7 +3247,6 @@ class ThymioGame:
                 )
 
                 if success:
-
                     return
 
                 if self.cancelled():
@@ -3099,8 +3256,6 @@ class ThymioGame:
                     )
 
                     return
-
-                # 路径失败后清除旧规划
 
                 await self.robot.stop()
 
@@ -3126,9 +3281,7 @@ class ThymioGame:
 
                     return
 
-        # ==========================
         # Frontier边界探索
-        # ==========================
 
         if (
             self.first_qr_found
@@ -3143,12 +3296,9 @@ class ThymioGame:
             success = await self.find_free_direction()
 
             if not success:
-
                 return
 
-        # ==========================
         # 沿当前方向持续前进
-        # ==========================
 
         result = await self.advance_to_obstacle()
 
@@ -3207,7 +3357,7 @@ class ThymioGame:
 
             return
 
-        # 第一阶段：机关任务
+        # 机关任务
 
         if self.puzzle_active:
 
@@ -3215,7 +3365,7 @@ class ThymioGame:
 
             return
 
-        # 第二阶段：获取钥匙后寻找出口
+        # 获取钥匙后寻找出口
 
         if self.fog_map.has_key:
 
@@ -3229,7 +3379,7 @@ class ThymioGame:
 
             return
 
-        # 第三阶段：普通自主探索
+        # 普通自主探索
 
         await self.exploration_step()
 
@@ -3246,16 +3396,13 @@ class ThymioGame:
 
             while self.handle_events():
 
-                # 主循环读取摄像头时
-                # 保证机器人处于停车状态
-
-                await self.robot.stop()
-
                 self.update_camera()
 
-                # 暂停状态
+                # 暂停状态必须停车
 
                 if self.ui.is_paused():
+
+                    await self.robot.stop()
 
                     self.render()
 
@@ -3269,6 +3416,8 @@ class ThymioGame:
 
                 if self.finished or self.error:
 
+                    await self.robot.stop()
+
                     self.render()
 
                     await self.client.sleep(
@@ -3277,9 +3426,11 @@ class ThymioGame:
 
                     continue
 
-                # 摄像头异常时停止游戏
+                # 摄像头异常保护
 
                 if self.frame is None:
+
+                    await self.robot.stop()
 
                     await self.fail(
                         "Câmara indisponível."
@@ -3287,9 +3438,11 @@ class ThymioGame:
 
                     continue
 
-                # 传感器异常时停止游戏
+                # 传感器异常保护
 
                 if not self.robot.sensors_available():
+
+                    await self.robot.stop()
 
                     await self.fail(
                         "Sensores indisponíveis."
@@ -3298,10 +3451,15 @@ class ThymioGame:
                     continue
 
                 # 执行自主任务
+                # 保留任务结束后的停车保护
 
-                await self.autonomous_step()
+                try:
 
-                await self.robot.stop()
+                    await self.autonomous_step()
+
+                finally:
+
+                    await self.robot.stop()
 
                 self.render()
 
@@ -3311,8 +3469,9 @@ class ThymioGame:
 
         finally:
 
-            await self.robot.stop()
+            # 无论如何退出都必须停车
 
+            await self.robot.stop()
 
     # ==========================
     # 释放系统资源

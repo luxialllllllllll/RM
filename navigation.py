@@ -806,7 +806,7 @@ class Navigation:
 
         self.failed_segments += 1
 
-        self.last_segment_steps = 0
+        # 保留本段已经执行并显示的格数，失败时不跳到目标。
 
         fog_map.clear_planned_path()
 
@@ -1014,15 +1014,11 @@ class Navigation:
             else:
 
                 if robot.has_obstacle():
-
-                    print(
-                        "Passagem frontal bloqueada."
-                    )
-
-                    return self.fail_segment(
-                        fog_map,
-                        OBSTACLE
-                    )
+                    print("Passagem frontal bloqueada.")
+                    if robot.is_close_to_wall():
+                        robot.latch_wall_stop()
+                        return self.fail_segment(fog_map, OBSTACLE)
+                    return self.fail_segment(fog_map, BLOCKED)
 
                 self.last_command = "FORWARD"
 
@@ -1033,61 +1029,46 @@ class Navigation:
                 "células sem paragens intermédias."
             )
 
-            # 核心修改
-            # 多个格子合并为一次连续电机运动
+            # 实际电机连续运行，进度回调在运动中逐格更新地图。
+            # 后退时记录实际行进方向，而不是机器人头部朝向。
+            reported_cells = 0.0
+            progress_failed = False
+            fog_map.start_estimated_motion()
+
+            def update_progress(progress):
+                nonlocal reported_cells, progress_failed
+                progress = max(reported_cells, min(float(cells), progress))
+                fog_map.record_motion_progress(desired, progress - reported_cells)
+                reported_cells = progress
+                completed = min(cells, int(progress + 1e-8))
+                while self.last_segment_steps < completed:
+                    position = segment[self.last_segment_steps + 1]
+                    if not self.update_estimated_position(
+                            fog_map, position, source="CONTINUOUS_SEGMENT"):
+                        progress_failed = True
+                        return False
+                    self.executed_steps += 1
+                    self.last_segment_steps += 1
+                    # 已走过的部分从未来 A* 路径中移除。
+                    remaining = fog_map.get_planned_path()
+                    if position in remaining:
+                        fog_map.set_planned_path(remaining[remaining.index(position):])
+                return True
 
             success = await robot.move_cells(
-                client,
-                cells,
-                backward=backward,
-                cancelled=cancelled,
-                on_update=on_update
-            )
+                client, cells, backward=backward, cancelled=cancelled,
+                on_update=on_update, on_progress=update_progress)
 
-            self.last_result = (
-                robot.get_motion_result()
-            )
+            self.last_result = robot.get_motion_result()
 
-            if not success:
-
-                print(
-                    "Movimento contínuo "
-                    "interrompido."
-                )
-
-                # 无法确定中途实际走了多少格
-                # 不更新任何未经确认的目标位置
-
+            if not success or progress_failed:
+                print("Movimento contínuo interrompido.")
                 return self.fail_segment(
-                    fog_map,
-                    self.last_result,
-                    source="SEGMENT_INTERRUPTED"
-                )
+                    fog_map, self.last_result,
+                    source="SEGMENT_UPDATE_FAILED" if progress_failed else "SEGMENT_INTERRUPTED")
 
-            # 连续运动完成后更新估计路径
-            # 不把这些位置标记为二维码确认位置
-
-            for position in segment[1:]:
-
-                success = (
-                    self.update_estimated_position(
-                        fog_map,
-                        position,
-                        source="CONTINUOUS_SEGMENT"
-                    )
-                )
-
-                if not success:
-
-                    return self.fail_segment(
-                        fog_map,
-                        BLOCKED,
-                        source="SEGMENT_UPDATE_FAILED"
-                    )
-
-                self.executed_steps += 1
-
-                self.last_segment_steps += 1
+            if self.last_segment_steps != cells:
+                return self.fail_segment(fog_map, BLOCKED, source="SEGMENT_UPDATE_FAILED")
 
             self.completed_segments += 1
 
@@ -1362,7 +1343,8 @@ class Navigation:
             # 已经到达停车位置时
             # 不再启动电机
 
-            if robot.is_close_to_wall():
+            if robot.can_scan_at_wall():
+                robot.latch_wall_stop()
 
                 self.last_result = OBSTACLE
 
@@ -1373,16 +1355,41 @@ class Navigation:
 
                 return OBSTACLE
 
-            # 使用新版底层连续运动控制
-            # 自动渐进加速及减速
+            # 无已知 A* 路径时仍按电机命令时间估算位置。
+            # 静态地图只限制图标，未知格子不会因此变为已确认道路。
+            dx, dy = DIRECTIONS[self.heading]
+            reported_cells = 0.0
+            displayed_cells = 0
+            display_blocked = not fog_map.is_trace_walkable(tuple(fog_map.robot_position))
+            fog_map.start_estimated_motion()
+            self.position_valid = False
+            self.position_status = ESTIMATED
+            fog_map.position_valid = False
+            fog_map.clear_planned_path()
+
+            def update_progress(progress):
+                nonlocal reported_cells, displayed_cells, display_blocked
+                progress = max(reported_cells, progress)
+                fog_map.record_motion_progress(self.heading, progress - reported_cells)
+                reported_cells = progress
+                while not display_blocked and displayed_cells < int(progress + 1e-8):
+                    x, y = fog_map.robot_position
+                    target = (x + dx, y + dy)
+                    if not fog_map.is_trace_walkable(target):
+                        # 显示不能穿墙；实体机器人仍由红外传感器停车。
+                        display_blocked = True
+                        break
+                    if not fog_map.update_estimated_position(
+                            target, heading=self.heading, source="FREE_ADVANCE"):
+                        display_blocked = True
+                        break
+                    displayed_cells += 1
+                    print(f"Posição estimada: {target}")
 
             result = await robot.move_until_obstacle(
-                client,
-                max_duration=max_duration,
-                cancelled=cancelled,
-                on_update=on_update,
-                adaptive_speed=True
-            )
+                client, max_duration=max_duration, cancelled=cancelled,
+                on_update=on_update, adaptive_speed=True,
+                on_progress=update_progress)
 
             self.last_result = result
 

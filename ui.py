@@ -88,9 +88,9 @@ QR_SCANNED_COLOR = (180, 145, 40)
 
 PATH_COLOR = (0, 229, 255)
 
-VISITED_COLOR = (65, 155, 220)
+VISITED_COLOR = (80, 220, 150)
 
-ESTIMATED_COLOR = (125, 160, 180)
+ESTIMATED_COLOR = (255, 170, 65)
 
 TARGET_COLOR = (190, 130, 255)
 
@@ -1517,64 +1517,18 @@ class GameUI:
     # ==========================
 
     def draw_visited_path(self, fog_map):
-
-        path = fog_map.visited_path or []
-
-        for position in path:
-
-            if not self.valid_position(position):
-
-                continue
-
-            pygame.draw.circle(
-
-                self.screen,
-
-                VISITED_COLOR,
-
-                self.cell_center(position),
-
-                3
-            )
-
-        for first, second in zip(
-            path,
-            path[1:]
-        ):
-
-            if not self.valid_position(first):
-
-                continue
-
-            if not self.valid_position(second):
-
-                continue
-
-            distance = (
-
-                abs(first[0] - second[0])
-
-                + abs(first[1] - second[1])
-            )
-
-            # 只连接相邻坐标
-
-            if distance != 1:
-
-                continue
-
-            pygame.draw.line(
-
-                self.screen,
-
-                VISITED_COLOR,
-
-                self.cell_center(first),
-
-                self.cell_center(second),
-
-                2
-            )
+        # QR 已定位的点与已校正的路线，不连接两个无可靠路径的定位点。
+        for position in fog_map.visited_path or []:
+            if self.valid_position(position):
+                pygame.draw.circle(self.screen, VISITED_COLOR, self.cell_center(position), 3)
+        for path in getattr(fog_map, "reconciled_paths", []):
+            for first, second in zip(path, path[1:]):
+                if not self.valid_position(first) or not self.valid_position(second):
+                    continue
+                if abs(first[0] - second[0]) + abs(first[1] - second[1]) != 1:
+                    continue
+                pygame.draw.line(self.screen, VISITED_COLOR,
+                                 self.cell_center(first), self.cell_center(second), 2)
 
 
     # ==========================
@@ -1582,34 +1536,27 @@ class GameUI:
     # ==========================
 
     def draw_estimated_path(self, fog_map):
-
-        path = getattr(
-            fog_map,
-            "estimated_path",
-            []
-        ) or []
-
-        # 使用空心圆表示估计位置
-        # 避免与已确认路线混淆
-
-        for position in path:
-
-            if not self.valid_position(position):
-
-                continue
-
-            pygame.draw.circle(
-
-                self.screen,
-
-                ESTIMATED_COLOR,
-
-                self.cell_center(position),
-
-                3,
-
-                width=1
-            )
+        # 橙色虚线只表示时间估计；不修改 known_map，也不作为 A* 已知道路。
+        paths = list(getattr(fog_map, "estimated_history", []))
+        paths.append(getattr(fog_map, "estimated_path", []) or [])
+        for path in paths:
+            for first, second in zip(path, path[1:]):
+                if not self.valid_position(first) or not self.valid_position(second):
+                    continue
+                if abs(first[0] - second[0]) + abs(first[1] - second[1]) != 1:
+                    continue
+                # 两段短线保留间隙，以区别已校正路线。
+                ax, ay = self.cell_center(first)
+                bx, by = self.cell_center(second)
+                dx, dy = bx - ax, by - ay
+                for start, end in ((0.0, 0.35), (0.65, 1.0)):
+                    p1 = (round(ax + dx * start), round(ay + dy * start))
+                    p2 = (round(ax + dx * end), round(ay + dy * end))
+                    pygame.draw.line(self.screen, ESTIMATED_COLOR, p1, p2, 2)
+            for position in path:
+                if self.valid_position(position):
+                    pygame.draw.circle(self.screen, ESTIMATED_COLOR,
+                                       self.cell_center(position), 3, width=1)
 
 
     # ==========================
@@ -2118,9 +2065,9 @@ class GameUI:
 
             ("Saída bloqueada", ERROR_COLOR),
 
-            ("Posição estimada", WARNING_COLOR),
+            ("Pos./rota estim.", WARNING_COLOR),
 
-            ("Rota estimada", ESTIMATED_COLOR),
+            ("Rota conciliada", VISITED_COLOR),
 
             ("Mecanismo", MECHANISM_COLOR)
         ]

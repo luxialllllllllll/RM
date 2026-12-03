@@ -6,7 +6,7 @@ from math import isfinite
 # 运动参数
 # ==========================
 
-SPEED = 200
+SPEED = 220
 TURN_SPEED = 70
 SLOW_SPEED = 50
 PUSH_SPEED = 60
@@ -21,6 +21,11 @@ MAX_TURN_RETREATS = 3
 # ==========================
 
 FRONT_SENSOR_IDS = (1, 2, 3)
+CENTER_SENSOR_ID = 2
+OUTER_SENSOR_IDS = (0, 4)
+SIDE_SENSOR_IDS = (0, 1, 3, 4)
+SIDE_SLOW_THRESHOLD = 3500
+SIDE_OBSTACLE_THRESHOLD = 4500
 REAR_SENSOR_IDS = (5, 6)
 
 SENSOR_COUNT = 7
@@ -31,7 +36,7 @@ SENSOR_COUNT = 7
 # ==========================
 
 # 保留实际测试的扫码停车距离
-OBSTACLE_THRESHOLD = 2000
+OBSTACLE_THRESHOLD = 3000
 
 # 正常前进减速阈值
 SLOW_THRESHOLD = 1200
@@ -51,9 +56,9 @@ PUSH_OBSTACLE_THRESHOLD = 4500
 # 运动时间参数
 # ==========================
 
-CELL_MOVE_TIME = 0.5
+CELL_MOVE_TIME = 1.5
 
-TURN_90_TIME = 3.2
+TURN_90_TIME = 3.25
 
 PUSH_TIME = 40.0
 RETREAT_TIME = 0.5
@@ -138,6 +143,9 @@ class Robot:
         self.segment_cells = 0
         self.segment_completed = False
 
+        # 前方停车后锁定扫码资格，实际再次移动时自动清除
+        self.wall_stop_latched = False
+
 
     # ==========================
     # 初始化传感器
@@ -201,6 +209,9 @@ class Robot:
             })
 
             self.last_command = command
+
+        if command != (0, 0):
+            self.wall_stop_latched = False
 
         return True
 
@@ -337,13 +348,20 @@ class Robot:
 
 
     def get_center_proximity(self):
-
-        return self.get_front_proximity()
+        return self.get_sensor_values((CENTER_SENSOR_ID,))
 
 
     def get_outer_proximity(self):
+        return self.get_sensor_values(OUTER_SENSOR_IDS)
 
-        return []
+    def get_side_value(self):
+        values = self.get_sensor_values(SIDE_SENSOR_IDS)
+        return max(values) if values else None
+
+    def has_side_obstacle(self):
+        # 斜向传感器只负责保护，不代表正前方扫码墙壁
+        value = self.get_side_value()
+        return value is None or value >= SIDE_OBSTACLE_THRESHOLD
 
 
     # ==========================
@@ -362,14 +380,9 @@ class Robot:
     # ==========================
 
     def get_front_value(self):
-
-        prox = self.get_front_proximity()
-
-        if not prox:
-
-            return None
-
-        return max(prox)
+        # 正前方距离只取中央传感器
+        values = self.get_center_proximity()
+        return values[0] if values else None
 
 
     def get_rear_value(self):
@@ -388,14 +401,12 @@ class Robot:
     # ==========================
 
     def has_obstacle(self):
-
-        value = self.get_front_value()
-
-        if value is None:
-
+        # 移动安全判断包含侧面保护；扫码仍使用 is_close_to_wall
+        values = self.get_proximity()
+        if len(values) != SENSOR_COUNT:
             return True
-
-        return value >= OBSTACLE_THRESHOLD
+        return (values[CENTER_SENSOR_ID] >= OBSTACLE_THRESHOLD
+                or max(values[i] for i in SIDE_SENSOR_IDS) >= SIDE_OBSTACLE_THRESHOLD)
 
 
     # ==========================
@@ -417,15 +428,24 @@ class Robot:
     # 判断是否需要减速
     # ==========================
 
+    def can_scan_at_wall(self):
+        # 只有停车时才可以使用已锁定的墙壁检测结果。
+        return (self.last_command == (0, 0)
+                and (self.wall_stop_latched or self.is_close_to_wall()))
+
+    def latch_wall_stop(self):
+        if self.last_command == (0, 0):
+            self.wall_stop_latched = True
+
+    def clear_wall_stop(self):
+        self.wall_stop_latched = False
+
     def should_slow_down(self):
-
-        value = self.get_front_value()
-
-        if value is None:
-
+        front = self.get_front_value()
+        side = self.get_side_value()
+        if front is None or side is None:
             return True
-
-        return value >= SLOW_THRESHOLD
+        return front >= SLOW_THRESHOLD or side >= SIDE_SLOW_THRESHOLD
 
 
     # ==========================
@@ -433,14 +453,9 @@ class Robot:
     # ==========================
 
     def needs_turn_retreat(self):
-
+        # 避免两侧平行墙壁一直触发旋转前后退
         value = self.get_front_value()
-
-        if value is None:
-
-            return True
-
-        return value >= TURN_CLEARANCE_THRESHOLD
+        return value is None or value >= TURN_CLEARANCE_THRESHOLD
 
 
     # ==========================
@@ -463,14 +478,9 @@ class Robot:
     # ==========================
 
     def has_rotation_obstacle(self, direction=None):
-
-        value = self.get_rear_value()
-
-        if value is None:
-
-            return True
-
-        return value >= ROTATE_THRESHOLD
+        # 旋转过程中所有传感器均参与紧急碰撞保护
+        values = self.get_proximity()
+        return len(values) != SENSOR_COUNT or max(values) >= ROTATE_THRESHOLD
 
 
     # ==========================
@@ -493,14 +503,9 @@ class Robot:
     # ==========================
 
     def has_box_contact(self):
-
-        value = self.get_front_value()
-
-        if value is None:
-
-            return False
-
-        return value >= BOX_CONTACT_THRESHOLD
+        # 箱子接触仍使用原来的中央三个传感器
+        values = self.get_front_proximity()
+        return bool(values) and max(values) >= BOX_CONTACT_THRESHOLD
 
 
     # ==========================
@@ -508,37 +513,20 @@ class Robot:
     # ==========================
 
     def calculate_forward_speed(self):
-
-        value = self.get_front_value()
-
-        if value is None:
-
+        values = self.get_proximity()
+        if len(values) != SENSOR_COUNT:
             return 0
-
-        # 到达停车阈值立即停止
-        if value >= OBSTACLE_THRESHOLD:
-
+        front = values[CENTER_SENSOR_ID]
+        side = max(values[i] for i in SIDE_SENSOR_IDS)
+        if front >= OBSTACLE_THRESHOLD or side >= SIDE_OBSTACLE_THRESHOLD:
             return 0
-
-        # 距离足够时正常前进
-        if value <= SLOW_THRESHOLD:
-
-            return SPEED
-
-        # 在减速区间内线性降低速度
-        ratio = (
-            (OBSTACLE_THRESHOLD - value)
-            /
-            (OBSTACLE_THRESHOLD - SLOW_THRESHOLD)
-        )
-
-        ratio = max(0.0, min(1.0, ratio))
-
-        speed = (
-            SLOW_SPEED
-            + (SPEED - SLOW_SPEED) * ratio
-        )
-
+        if front <= SLOW_THRESHOLD:
+            speed = SPEED
+        else:
+            ratio = (OBSTACLE_THRESHOLD - front) / (OBSTACLE_THRESHOLD - SLOW_THRESHOLD)
+            speed = SLOW_SPEED + (SPEED - SLOW_SPEED) * max(0.0, min(1.0, ratio))
+        if side >= SIDE_SLOW_THRESHOLD:
+            speed = min(speed, SLOW_SPEED)
         return int(speed)
 
 
@@ -632,64 +620,26 @@ class Robot:
     # ==========================
 
     def get_sensor_status(self):
-
         prox = self.get_proximity()
-
         if len(prox) != SENSOR_COUNT:
-
-            return {
-                "available": False,
-                "values": []
-            }
-
-        front = [
-            prox[i]
-            for i in FRONT_SENSOR_IDS
-        ]
-
-        rear = [
-            prox[i]
-            for i in REAR_SENSOR_IDS
-        ]
-
+            return {"available": False, "values": []}
+        front = [prox[i] for i in FRONT_SENSOR_IDS]
+        rear = [prox[i] for i in REAR_SENSOR_IDS]
+        center = prox[CENTER_SENSOR_ID]
+        side = max(prox[i] for i in SIDE_SENSOR_IDS)
         return {
-            "available": True,
-            "values": prox,
-            "front_values": front,
-            "rear_values": rear,
-
-            "front": max(front),
-            "center": max(front),
-            "rear": max(rear),
-
-            "outer_left": 0,
-            "outer_right": 0,
-
-            "side_sensors_available": False,
-
-            "front_obstacle": (
-                max(front) >= OBSTACLE_THRESHOLD
-            ),
-
-            "rear_obstacle": (
-                max(rear) >= REAR_THRESHOLD
-            ),
-
-            "close_to_wall": (
-                max(front) >= OBSTACLE_THRESHOLD
-            ),
-
-            "slow_down": (
-                max(front) >= SLOW_THRESHOLD
-            ),
-
-            "turn_retreat": (
-                max(front) >= TURN_CLEARANCE_THRESHOLD
-            ),
-
-            "box_contact": (
-                max(front) >= BOX_CONTACT_THRESHOLD
-            )
+            "available": True, "values": prox,
+            "front_values": front, "rear_values": rear,
+            "front": center, "center": center, "rear": max(rear),
+            "outer_left": prox[0], "outer_right": prox[4],
+            "side_sensors_available": True, "side": side,
+            "side_obstacle": side >= SIDE_OBSTACLE_THRESHOLD,
+            "front_obstacle": center >= OBSTACLE_THRESHOLD,
+            "rear_obstacle": max(rear) >= REAR_THRESHOLD,
+            "close_to_wall": center >= OBSTACLE_THRESHOLD,
+            "slow_down": center >= SLOW_THRESHOLD or side >= SIDE_SLOW_THRESHOLD,
+            "turn_retreat": center >= TURN_CLEARANCE_THRESHOLD,
+            "box_contact": max(front) >= BOX_CONTACT_THRESHOLD
         }
 
 
@@ -767,13 +717,24 @@ class Robot:
         cancelled=None,
         direction=None,
         on_update=None,
-        mechanism_check=None
+        mechanism_check=None,
+        on_progress=None
     ):
 
         start = monotonic()
 
         self.last_motion_result = None
         self.last_motion_duration = 0.0
+
+        # 只从电机指令成功发出后计时，停车等待不计入路线。
+        motion_started = None
+
+        def report_progress(completed=False):
+            if on_progress is None or motion_started is None:
+                return True
+            elapsed = duration if completed else min(
+                duration, max(0.0, monotonic() - motion_started))
+            return on_progress(elapsed / CELL_MOVE_TIME) is not False
 
         try:
 
@@ -810,6 +771,12 @@ class Robot:
 
             while monotonic() - start < duration:
 
+                # 在安全检查前记录上一控制周期已经执行的运动。
+                if not report_progress():
+                    await self.stop()
+                    self.set_motion_result(BLOCKED, start)
+                    return False
+
                 # 检查取消操作
                 if self.is_cancelled(cancelled):
 
@@ -840,9 +807,10 @@ class Robot:
                 # 普通前进
                 if mode == "FRONT":
 
-                    if self.has_obstacle():
+                    if self.is_close_to_wall():
 
                         await self.stop()
+                        self.latch_wall_stop()
 
                         self.set_motion_result(
                             OBSTACLE,
@@ -854,6 +822,12 @@ class Robot:
                         return False
 
                 # 后退
+                    if self.has_side_obstacle():
+                        await self.stop()
+                        self.set_motion_result(BLOCKED, start)
+                        print("Obstáculo lateral detetado.", self.get_proximity())
+                        return False
+
                 elif mode == "REAR":
 
                     if self.has_rear_obstacle():
@@ -955,6 +929,12 @@ class Robot:
 
                     return False
 
+                if motion_started is None:
+                    motion_started = monotonic()
+                    # 定时网格移动从电机命令成功后开始计算。
+                    if on_progress is not None:
+                        start = motion_started
+
                 self.notify_update(on_update)
 
                 remaining = (
@@ -972,6 +952,11 @@ class Robot:
                     )
 
             await self.stop()
+
+            # 仅正常完成定时运动时结算最后一个格子，避免取消后跳到目标。
+            if not report_progress(completed=True):
+                self.set_motion_result(BLOCKED, start)
+                return False
 
             self.set_motion_result(
                 COMPLETED,
@@ -1054,7 +1039,8 @@ class Robot:
         cells,
         backward=False,
         cancelled=None,
-        on_update=None
+        on_update=None,
+        on_progress=None
     ):
 
         self.segment_cells = 0
@@ -1102,7 +1088,8 @@ class Robot:
             duration,
             mode=mode,
             cancelled=cancelled,
-            on_update=on_update
+            on_update=on_update,
+            on_progress=on_progress
         )
 
         if success:
@@ -1126,13 +1113,31 @@ class Robot:
         max_duration=MAX_FORWARD_TIME,
         cancelled=None,
         on_update=None,
-        adaptive_speed=True
+        adaptive_speed=True,
+        on_progress=None
     ):
 
         start = monotonic()
 
         self.last_motion_result = None
         self.last_motion_duration = 0.0
+
+        # 仍然是定时估算，不读取编码器或实际电机速度反馈。
+        # 连续减速时使用已发送的电机目标值修正显示进度。
+        # 这样低速靠墙时不会按全速每 1.5 秒虚增一格。
+        estimated_cells = 0.0
+        progress_clock = None
+        progress_speed = 0
+
+        def report_progress():
+            nonlocal estimated_cells, progress_clock
+            if on_progress is None or progress_clock is None:
+                return
+            now = monotonic()
+            elapsed = max(0.0, now - progress_clock)
+            progress_clock = now
+            estimated_cells += elapsed * abs(progress_speed) / (SPEED * CELL_MOVE_TIME)
+            on_progress(estimated_cells)
 
         try:
 
@@ -1158,6 +1163,8 @@ class Robot:
 
             while monotonic() - start < max_duration:
 
+                report_progress()
+
                 if self.is_cancelled(cancelled):
 
                     self.set_motion_result(
@@ -1176,10 +1183,11 @@ class Robot:
 
                     return SENSOR_ERROR
 
-                # 达到2000立即停车
+                # 中央传感器达到停车阈值后锁定扫码状态
                 if self.is_close_to_wall():
 
                     await self.stop()
+                    self.latch_wall_stop()
 
                     self.set_motion_result(
                         OBSTACLE,
@@ -1203,6 +1211,13 @@ class Robot:
                     return OBSTACLE
 
                 # 根据距离计算目标速度
+                # 侧面保护停车，不进入扫码状态
+                if self.has_side_obstacle():
+                    await self.stop()
+                    self.set_motion_result(BLOCKED, start)
+                    print("Obstáculo lateral detetado.", self.get_proximity())
+                    return BLOCKED
+
                 if adaptive_speed:
 
                     target_speed = (
@@ -1218,11 +1233,11 @@ class Robot:
 
                     await self.stop()
 
-                    result = (
-                        OBSTACLE
-                        if self.is_close_to_wall()
-                        else SENSOR_ERROR
-                    )
+                    result = (OBSTACLE if self.is_close_to_wall() else
+                              BLOCKED if self.has_side_obstacle() else SENSOR_ERROR)
+
+                    if result == OBSTACLE:
+                        self.latch_wall_stop()
 
                     self.set_motion_result(
                         result,
@@ -1245,11 +1260,19 @@ class Robot:
 
                     return CANCELLED
 
+                # 更新目标速度前，先结算上一速度的执行时间。
+                report_progress()
+                if on_progress is not None:
+                    progress_speed = self.current_speed
+                    progress_clock = monotonic()
+
                 self.notify_update(on_update)
 
                 await client.sleep(
                     CONTROL_INTERVAL
                 )
+
+            report_progress()
 
             self.set_motion_result(
                 TIMEOUT,

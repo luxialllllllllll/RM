@@ -49,18 +49,13 @@ STOP_TIME = 0.3
 
 # 二维码扫描参数
 
-SCAN_TIMEOUT = 8.0
+SCAN_TIMEOUT = 15.0
 SCAN_INTERVAL = 0.2
 QR_CONFIRMATIONS = 2
+QR_FOCUS_WAIT = 2.0
+QR_SCAN_AREA_RATIO = 0
 
-# 停车后等待摄像头对焦
-
-QR_FOCUS_WAIT = 1.0
-
-# 不额外限制二维码面积
-# 通过红外传感器判断扫描距离
-
-QR_SCAN_AREA_RATIO = 0.0
+MAX_SCAN_ATTEMPTS = 3
 
 MAX_FORWARD_TIME = 15.0
 MAX_FORWARD_ATTEMPTS = 3
@@ -240,6 +235,8 @@ class ThymioGame:
 
         self.camera = Camera()
         self.ui = GameUI()
+        # 摄像头初始化可能阻塞传感器更新，先接收新读数再开始。
+        await self.client.sleep(0.35)
 
         # 使用实体机器人模式
         # 不进行自动校准
@@ -407,27 +404,10 @@ class ThymioGame:
     # 运动过程中的界面更新
     # ==========================
     def motion_update(self, *args, **kwargs):
-
-        # 移动期间不识别二维码
-
+        # 摄像头线程负责获取画面，移动中不解码二维码
         self.detection = None
-
-        now = monotonic()
-
-        # 限制界面刷新频率
-        # 不影响底层传感器检测
-
-        last_update = getattr(
-            self,
-            "_last_motion_render",
-            0.0
-        )
-
-        if now - last_update >= 0.15:
-
-            self._last_motion_render = now
-
-            self.render()
+        self.update_camera()
+        self.render()
 
 
     # ==========================
@@ -675,9 +655,9 @@ class ThymioGame:
 
             return None
 
-        # 保留近距离扫码限制
+        # 进入扫码前需要墙壁检测，停车后的阈值波动不取消扫码。
 
-        if not self.robot.is_close_to_wall():
+        if not self.robot.can_scan_at_wall():
 
             print(
                 "Distância insuficiente "
@@ -686,6 +666,7 @@ class ThymioGame:
 
             return None
 
+        self.robot.latch_wall_stop()
         self.state = "SCANNING"
         self.detection = None
 
@@ -752,15 +733,7 @@ class ThymioGame:
 
                     return None
 
-                # 防止机器人离开有效扫码区域
-
-                if not self.robot.is_close_to_wall():
-
-                    print(
-                        "Condição de proximidade perdida."
-                    )
-
-                    return None
+                # 电机保持停车时，不重复判断红外数值是否仍大于阈值。
 
                 # 获取最新画面和画面编号
 
@@ -812,10 +785,7 @@ class ThymioGame:
                 if self.cancelled():
                     return None
 
-                if (
-                    not self.robot.sensors_available()
-                    or not self.robot.is_close_to_wall()
-                ):
+                if not self.robot.sensors_available():
 
                     return None
 
@@ -872,7 +842,7 @@ class ThymioGame:
                         f"/{QR_CONFIRMATIONS}"
                     )
 
-                if confirmed is not None:
+                if isinstance(confirmed, dict):
 
                     self.detection = confirmed
 
@@ -991,12 +961,6 @@ class ThymioGame:
 
             return False
 
-        initial_corridor = (
-            not self.first_qr_found
-            and self.initial_straight
-            and qr_id == "QR4"
-        )
-
         success = self.fog_map.process_qr(
             qr_id
         )
@@ -1024,18 +988,7 @@ class ThymioGame:
 
         # 首次直行到达QR4后补全入口通道
 
-        if initial_corridor:
-
-            reveal_corridor = getattr(
-                self.fog_map,
-                "reveal_start_corridor",
-                None
-            )
-
-            if callable(reveal_corridor):
-
-                reveal_corridor()
-
+        self.robot.clear_wall_stop()
         self.last_detection_id = qr_id
 
         self.first_qr_found = True
@@ -1189,180 +1142,80 @@ class ThymioGame:
     # ==========================
 
     async def advance_to_obstacle(self):
-
         self.state = "MOVING"
-
         self.detection = None
         self.stop_reason = None
-
-        if not self.navigation.heading_valid:
-
+        if self.cancelled():
             await self.robot.stop()
-
+            return CANCELLED
+        if not self.navigation.heading_valid or not self.robot.sensors_available():
+            await self.robot.stop()
+            self.stop_reason = BLOCKED
             return BLOCKED
-
-        for attempt in range(
-            MAX_FORWARD_ATTEMPTS
-        ):
-
-            if self.cancelled():
-
-                await self.robot.stop()
-
-                return CANCELLED
-
-            if not self.robot.sensors_available():
-
-                await self.robot.stop()
-
-                return BLOCKED
-
-            if self.robot.is_close_to_wall():
-
-                await self.robot.stop()
-
-                self.stop_reason = OBSTACLE
-
-                return OBSTACLE
-
-            print(
-                f"A avançar: tentativa {attempt + 1}"
-            )
-
-            result = (
-                await self.navigation.advance_until_obstacle(
-                    self.client,
-                    self.robot,
-                    self.fog_map,
-                    cancelled=self.cancelled,
-                    on_update=self.motion_update,
-                    max_duration=MAX_FORWARD_TIME
-                )
-            )
-
-            self.stop_reason = result
-
+        if self.robot.can_scan_at_wall():
             await self.robot.stop()
-
-            self.update_camera()
-            self.render()
-
-            if result == OBSTACLE:
-
-                print(
-                    "Obstáculo frontal detetado."
-                )
-
-                return OBSTACLE
-
-            if result == CANCELLED:
-
-                return CANCELLED
-
-            if result == TIMEOUT:
-
-                print(
-                    "Limite de movimento atingido."
-                )
-
-                continue
-
-            if result == BLOCKED:
-
-                print("Movimento bloqueado.")
-
-                return BLOCKED
-
-            return result
-
-        return TIMEOUT
+            self.robot.latch_wall_stop()
+            self.stop_reason = OBSTACLE
+            return OBSTACLE
+        if self.robot.has_side_obstacle():
+            await self.robot.stop()
+            self.stop_reason = BLOCKED
+            print("Obstáculo lateral detetado.", self.robot.get_proximity())
+            return BLOCKED
+        # 超时立即停车，不连续重试或自动转向
+        result = await self.navigation.advance_until_obstacle(
+            self.client, self.robot, self.fog_map,
+            cancelled=self.cancelled, on_update=self.motion_update,
+            max_duration=MAX_FORWARD_TIME)
+        self.stop_reason = result
+        await self.robot.stop()
+        self.update_camera()
+        self.render()
+        print(f"Resultado do avanço: {result}")
+        return result
 
 
     # ==========================
     # 寻找可通行方向
     # ==========================
 
-    async def find_free_direction(
-        self,
-        preferred=None
-    ):
-
+    async def find_free_direction(self, preferred=None):
         await self.robot.stop()
-
+        # 初始阶段不允许任何自动寻找方向
+        if not self.first_qr_found:
+            await self.block("Rotação não permitida antes de QR4.")
+            return False
         self.state = "TURNING"
-
         if not self.robot.sensors_available():
             return False
-
         if not self.navigation.heading_valid:
-
-            await self.block(
-                "Orientação desconhecida."
-            )
-
+            await self.block("Orientação desconhecida.")
             return False
-
-        print(
-            "A procurar passagem livre..."
-        )
-
-        # 优先使用规划方向或二维码线索
-
+        # 侧面过近但正前方没有墙壁：只停车，不开始自转
+        if self.robot.has_side_obstacle() and not self.robot.is_close_to_wall():
+            await self.block("Obstáculo lateral detetado.")
+            return False
+        print("A procurar passagem livre...")
         if preferred is not None:
-
-            success = await self.face_direction(
-                preferred
-            )
-
+            success = await self.face_direction(preferred)
             if not success:
                 return False
-
-            if (
-                self.robot.sensors_available()
-                and not self.robot.has_obstacle()
-            ):
-
+            if self.robot.sensors_available() and not self.robot.has_obstacle():
                 return True
-
-        # 执行有限次数的局部探索
-
-        for attempt in range(
-            MAX_TURN_ATTEMPTS
-        ):
-
-            if self.cancelled():
+        for attempt in range(MAX_TURN_ATTEMPTS):
+            if self.cancelled() or not self.robot.sensors_available():
                 return False
-
-            if not self.robot.sensors_available():
+            if self.robot.has_side_obstacle() and not self.robot.is_close_to_wall():
+                await self.block("Obstáculo lateral detetado.")
                 return False
-
-            print(
-                f"Tentativa de rotação: "
-                f"{attempt + 1}"
-            )
-
-            success = await self.turn(
-                "RIGHT"
-            )
-
+            print(f"Tentativa de rotação: {attempt + 1}")
+            success = await self.turn("RIGHT")
             if not success:
                 return False
-
-            if (
-                self.robot.sensors_available()
-                and not self.robot.has_obstacle()
-            ):
-
-                print(
-                    "Passagem livre encontrada."
-                )
-
+            if self.robot.sensors_available() and not self.robot.has_obstacle():
+                print("Passagem livre encontrada.")
                 return True
-
-        await self.block(
-            "Não foi encontrada uma passagem livre."
-        )
-
+        await self.block("Não foi encontrada uma passagem livre.")
         return False
 
 
@@ -1574,70 +1427,23 @@ class ThymioGame:
     # ==========================
 
     async def recover_navigation(self):
-
         await self.robot.stop()
-
         self.clear_path()
-
         if self.cancelled():
             return False
-
-        if not self.robot.sensors_available():
-
-            await self.block(
-                "Sensores indisponíveis."
-            )
-
+        if not self.robot.sensors_available() or not self.navigation.heading_valid:
+            await self.block("Sensores ou orientação indisponíveis.")
             return False
-
-        if not self.navigation.heading_valid:
-
-            await self.block(
-                "Orientação desconhecida."
-            )
-
-            return False
-
         self.relocalizing = True
         self.state = "RELOCALIZING"
-
-        print(
-            "A procurar um código QR "
-            "para recuperar a localização."
-        )
-
+        print("A procurar um código QR para recuperar a localização.")
         result = await self.advance_to_obstacle()
-
         if result == OBSTACLE:
-
-            await self.robot.stop_and_wait(
-                self.client
-            )
-
-            print(
-                "A aguardar leitura do código QR."
-            )
-
+            print("A aguardar leitura do código QR.")
             return True
-
         if result == CANCELLED:
             return False
-
-        if result in (BLOCKED, TIMEOUT):
-
-            self.no_qr_attempts += 1
-
-            if self.no_qr_attempts >= MAX_TURN_ATTEMPTS:
-
-                await self.block(
-                    "Não foi possível recuperar "
-                    "a localização."
-                )
-
-                return False
-
-            return await self.find_free_direction()
-
+        await self.block(f"Recuperação interrompida: {result}")
         return False
 
 
@@ -2617,7 +2423,7 @@ class ThymioGame:
             return
 
         if (
-            not self.robot.is_close_to_wall()
+            not self.robot.can_scan_at_wall()
             and self.navigation.can_navigate()
         ):
 
@@ -2655,28 +2461,7 @@ class ThymioGame:
             return
 
         if result != OBSTACLE:
-
-            if result in (BLOCKED, TIMEOUT):
-
-                self.no_qr_attempts += 1
-
-                if self.no_qr_attempts >= MAX_TURN_ATTEMPTS:
-
-                    await self.block(
-                        "Não foi possível encontrar "
-                        "uma referência para a saída."
-                    )
-
-                    return
-
-                await self.find_free_direction()
-
-                return
-
-            await self.block(
-                f"Movimento interrompido: {result}"
-            )
-
+            await self.block(f"Movimento interrompido: {result}")
             return
 
         # 出口阶段允许读取其他定位二维码
@@ -3136,8 +2921,12 @@ class ThymioGame:
             return False
 
         if detection is None:
-
-            return await self.handle_wall_without_qr()
+            print("A repetir leitura com o robô parado.")
+            detection = await self.scan_near_qr(timeout=min(8.0, SCAN_TIMEOUT))
+            if self.cancelled():
+                return False
+            if detection is None:
+                return await self.handle_wall_without_qr()
 
         success = await self.process_exploration_qr(
             detection
@@ -3157,186 +2946,71 @@ class ThymioGame:
     # ==========================
 
     async def exploration_step(self):
-
         self.exploration_steps += 1
-
         if self.exploration_steps > MAX_EXPLORATION_STEPS:
-
-            await self.block(
-                "Limite de exploração atingido."
-            )
-
+            await self.block("Limite de exploração atingido.")
             return
-
         if self.cancelled():
-
             await self.robot.stop()
-
             return
-
         self.state = "EXPLORING"
-
-        # 检查传感器和朝向
-
         if not self.robot.sensors_available():
-
-            await self.block(
-                "Sensores indisponíveis."
-            )
-
+            await self.block("Sensores indisponíveis.")
             return
-
         if not self.navigation.heading_valid:
-
-            await self.block(
-                "Orientação desconhecida."
-            )
-
+            await self.block("Orientação desconhecida.")
             return
-
-        # 优先处理近距离墙面
-
-        if self.robot.is_close_to_wall():
-
+        if self.robot.can_scan_at_wall():
             await self.scan_exploration_wall()
-
             return
-
-        # 处理转向后的定位失效
-
-        if (
-            self.first_qr_found
-            and self.relocalizing
-            and not self.navigation.can_navigate()
-        ):
-
+        if self.robot.has_side_obstacle():
+            await self.block("Obstáculo lateral detetado.")
+            return
+        if not self.navigation.can_navigate():
+            self.relocalizing = True
             success = await self.recover_navigation()
-
-            if not success:
-
-                if not self.error and not self.cancelled():
-
-                    await self.block(
-                        "Não foi possível recuperar "
-                        "a navegação."
-                    )
-
-                return
-
-            if self.robot.is_close_to_wall():
-
+            if success and self.robot.can_scan_at_wall():
                 await self.scan_exploration_wall()
-
+            elif not success and not self.error and not self.cancelled():
+                await self.block("Não foi possível recuperar a navegação.")
             return
-
-        # 已知地图路径规划
-
-        if (
-            self.first_qr_found
-            and self.navigation.can_navigate()
-        ):
-
-            path = self.update_path()
-
-            if path and len(path) > 1:
-
-                success = (
-                    await self.execute_planned_path(
-                        path
-                    )
-                )
-
-                if success:
-                    return
-
-                if self.cancelled():
-
-                    await self.motion_failed(
-                        "Exploração interrompida."
-                    )
-
-                    return
-
-                await self.robot.stop()
-
-                self.clear_path()
-
-                if not self.navigation.heading_valid:
-
-                    await self.block(
-                        "Orientação desconhecida."
-                    )
-
-                    return
-
-                if self.robot.is_close_to_wall():
-
-                    await self.scan_exploration_wall()
-
-                    return
-
-                if not self.navigation.can_navigate():
-
-                    self.relocalizing = True
-
-                    return
-
-        # Frontier边界探索
-
-        if (
-            self.first_qr_found
-            and self.exploration.mode == "OBSERVE"
-            and not self.relocalizing
-        ):
-
-            print(
-                "A explorar uma nova passagem."
-            )
-
+        path = self.update_path()
+        if path and len(path) > 1:
+            success = await self.execute_planned_path(path)
+            if success:
+                return
+            if self.cancelled():
+                await self.motion_failed("Exploração interrompida.")
+                return
+            await self.robot.stop()
+            self.clear_path()
+            if not self.navigation.heading_valid:
+                await self.block("Orientação desconhecida.")
+                return
+            if self.robot.can_scan_at_wall():
+                await self.scan_exploration_wall()
+                return
+            if self.robot.has_side_obstacle() or self.robot.get_motion_result() == TIMEOUT:
+                await self.block("Movimento interrompido por proteção.")
+                return
+            if not self.navigation.can_navigate():
+                self.relocalizing = True
+                return
+        # 合法的 Frontier 探索允许在二维码定位之后选择方向
+        if self.exploration.mode == "OBSERVE" and not self.relocalizing:
+            print("A explorar uma nova passagem.")
             success = await self.find_free_direction()
-
             if not success:
                 return
-
-        # 沿当前方向持续前进
-
         result = await self.advance_to_obstacle()
-
         if result == CANCELLED:
-
-            await self.motion_failed(
-                "Exploração interrompida."
-            )
-
+            await self.motion_failed("Exploração interrompida.")
             return
-
         if result == OBSTACLE:
-
             await self.scan_exploration_wall()
-
             return
-
-        if result in (BLOCKED, TIMEOUT):
-
-            self.no_qr_attempts += 1
-
-            if self.no_qr_attempts >= MAX_TURN_ATTEMPTS:
-
-                await self.block(
-                    "Não foi encontrada passagem."
-                )
-
-                return
-
-            await self.find_free_direction()
-
-            return
-
         await self.robot.stop()
-
-        await self.block(
-            f"Movimento interrompido: {result}"
-        )
+        await self.block(f"Movimento interrompido: {result}")
 
 
     # ==========================
@@ -3344,43 +3018,58 @@ class ThymioGame:
     # ==========================
 
     async def autonomous_step(self):
-
-        if self.finished or self.error:
-
+        if self.finished or self.error or self.cancelled():
             await self.robot.stop()
-
             return
 
-        if self.cancelled():
-
+        # 第一次读取 QR4 之前只能直行，不允许寻找其他方向
+        if not self.first_qr_found:
+            self.initial_straight = True
+            self.clear_path()
+            self.set_expected_qr("QR4")
+            if not self.robot.sensors_available():
+                await self.block("Sensores indisponíveis.")
+                return
+            if not self.navigation.heading_valid or self.navigation.heading != INITIAL_HEADING:
+                await self.block("Orientação inicial incorreta.")
+                return
+            print("Percurso inicial até QR4.")
+            print("Sensores:", self.robot.get_proximity())
+            if not self.robot.can_scan_at_wall():
+                result = await self.advance_to_obstacle()
+                if result == CANCELLED or self.cancelled():
+                    await self.robot.stop()
+                    return
+                if result != OBSTACLE:
+                    await self.block(f"Percurso inicial interrompido: {result}")
+                    return
             await self.robot.stop()
-
+            self.state = "SCANNING"
+            detection = await self.scan_near_qr(expected="QR4")
+            if self.cancelled():
+                await self.robot.stop()
+                return
+            if not isinstance(detection, dict) or detection.get("id") != "QR4":
+                self.no_qr_attempts += 1
+                print(f"QR4 não encontrado: {self.no_qr_attempts}/3")
+                if self.no_qr_attempts >= 3:
+                    await self.block("Não foi possível identificar QR4.")
+                return
+            self.set_expected_qr(None)
+            success = await self.process_normal_qr("QR4")
+            if not success and not self.error and not self.cancelled():
+                await self.block("Não foi possível processar QR4.")
             return
-
-        # 机关任务
 
         if self.puzzle_active:
-
             await self.puzzle_step()
-
             return
-
-        # 获取钥匙后寻找出口
-
         if self.fog_map.has_key:
-
             if not self.exit_search_started:
-
                 await self.begin_exit_search()
-
             else:
-
                 await self.exit_search_step()
-
             return
-
-        # 普通自主探索
-
         await self.exploration_step()
 
 
@@ -3478,27 +3167,16 @@ class ThymioGame:
     # ==========================
 
     async def close(self):
-
         self.running = False
-
         try:
-
-            await self.robot.stop()
-
+            await self.robot.stop(force=True)
         finally:
-
             try:
-
                 if self.camera is not None:
-
                     self.camera.close()
-
             finally:
-
                 if self.ui is not None:
-
                     self.ui.close()
-
         print("Sistema encerrado.")
 
 

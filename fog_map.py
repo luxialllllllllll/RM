@@ -111,6 +111,12 @@ class FogMap:
         self.planned_path = []
         self.visited_path = []
         self.estimated_path = []
+        # 独立保存每段路线，避免把定位跳变错误连接成实际轨迹。
+        self.estimated_history = []
+        self.reconciled_paths = []
+        self.motion_anchor = START
+        self.motion_legs = []
+        self.motion_trace_reliable = True
         self.explored = set()
 
         # 二维码记录
@@ -410,34 +416,190 @@ class FogMap:
     # 记录已经经过的路径
     # ==========================
 
-    def reveal_path(self, path):
+    def is_trace_walkable(self, position):
+        # 静态地图只用于限制显示和 QR 校正，不替代 A* 的已知地图。
+        x, y = position
+        return (self.in_bounds(x, y) and is_walkable(x, y)
+                and not self.is_wall(x, y)
+                and not self.is_exit_locked(x, y)
+                and not self.is_dynamic_obstacle(x, y))
 
+    def record_motion_progress(self, direction, delta_cells):
+        # 记录已下发运动的方向与时间估计，而不是 A* 的未来路线。
+        if direction not in range(4) or delta_cells <= 0:
+            return
+        if self.motion_legs and self.motion_legs[-1][0] == direction:
+            old_direction, length = self.motion_legs[-1]
+            self.motion_legs[-1] = (old_direction, length + delta_cells)
+        else:
+            self.motion_legs.append((direction, float(delta_cells)))
+
+    def archive_estimated_path(self):
+        if self.estimated_path:
+            self.estimated_history.append(list(self.estimated_path))
+            self.estimated_path.clear()
+
+    def break_motion_trace(self):
+        # 保护后退、推箱子和失败的旋转等没有完整方向记录。
+        # 不把这些动作前后的估算轨迹拼成一条已确认路线。
+        self.archive_estimated_path()
+        self.motion_trace_reliable = False
+
+    def infer_motion_path(self, destination):
+        # 使用 QR 两端位置与实际下发的直线运动方向重建路线。
+        # 不运行 A* 猜测历史；多个候选时保持估算状态。
+        origin = tuple(self.motion_anchor)
+        destination = tuple(destination)
+        if (not self.motion_trace_reliable or not self.motion_legs
+                or not self.is_trace_walkable(origin)
+                or not self.is_trace_walkable(destination)):
+            return None
+
+        if origin == destination:
+            return None
+
+        legs = [direction for direction, length in self.motion_legs if length > 0]
+        if not legs or len(legs) > 8:
+            return None
+
+        def line_to_qr(position, direction, lateral_limit=1):
+            # QR 停车坐标可能与通道实际行驶的横向位置相差一格。
+            # 允许最后一格的横向校正，但所有格子必须是合法通道。
+            dx, dy = DIRECTIONS[direction]
+            rx, ry = destination[0] - position[0], destination[1] - position[1]
+            forward = rx * dx + ry * dy
+            lateral = rx * (-dy) + ry * dx
+            if forward < 1 or abs(lateral) > lateral_limit:
+                return None
+            points = []
+            for step in range(1, forward + 1):
+                cell = (position[0] + dx * step, position[1] + dy * step)
+                if not self.is_trace_walkable(cell):
+                    return None
+                points.append(cell)
+            if lateral:
+                points.append(destination)
+            return points
+
+        # 纯直线运动直接由 QR 两端校正，避免时间偏差造成中间缺格。
+        if len(legs) == 1:
+            suffix = line_to_qr(origin, legs[0])
+            return [origin] + suffix if suffix else None
+
+        # 多次转向时仅接受与记录方向完全一致、且唯一的地图路线。
+        # 搜索只是验证历史方向，不给机器人提供新的未知地图规划。
+        candidates = set()
+        budget = 3000
+        exhausted = False
+
+        def search(index, position, path):
+            nonlocal budget, exhausted
+            if len(candidates) > 1 or exhausted:
+                return
+            budget -= 1
+            if budget < 0:
+                exhausted = True
+                return
+            direction = legs[index]
+            if index == len(legs) - 1:
+                suffix = line_to_qr(position, direction, lateral_limit)
+                if suffix:
+                    candidates.add(tuple(path + suffix))
+                return
+            dx, dy = DIRECTIONS[direction]
+            extension = []
+            for step in range(1, max(ROWS, COLS) + 1):
+                cell = (position[0] + dx * step, position[1] + dy * step)
+                if not self.is_trace_walkable(cell):
+                    break
+                extension.append(cell)
+                search(index + 1, cell, path + extension)
+                if len(candidates) > 1 or exhausted:
+                    return
+
+        # 优先选择不需要横向修正的唯一方向一致路线。
+        lateral_limit = 0
+        search(0, origin, [origin])
+        if not candidates and not exhausted:
+            lateral_limit = 1
+            search(0, origin, [origin])
+        if exhausted or len(candidates) != 1:
+            return None
+        return list(next(iter(candidates)))
+
+    def reveal_reconciled_corridor(self, path):
+        # 补全 QR 校正路线两侧连续的通道，最多向每侧扩展两格。
+        # 遇到墙壁即停止，避免穿墙解锁；不将其他区域整块解锁。
+        if not path or not all(self.is_trace_walkable(p) for p in path):
+            return False
+        for a, b in zip(path, path[1:]):
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            if abs(dx) + abs(dy) != 1:
+                return False
+        for a, b in zip(path, path[1:]):
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            for x, y in (a, b):
+                self.observe_cell(x, y, REVEALED)
+                for side in (-1, 1):
+                    for distance in (1, 2):
+                        offset = side * distance
+                        nx, ny = x - dy * offset, y + dx * offset
+                        if not self.in_bounds(nx, ny):
+                            break
+                        if self.is_exit_locked(nx, ny) or self.is_dynamic_obstacle(nx, ny):
+                            break
+                        value = int(MAZE[ny][nx])
+                        self.observe_cell(nx, ny, value)
+                        if value == WALL:
+                            break
+        self.reveal_path(path)
+        print(f'Percurso conciliado por QR: {len(path) - 1} células.')
+        return True
+
+    def reconcile_motion_trace(self, position):
+        position = tuple(position)
+        if (not self.motion_legs and not self.estimated_path
+                and position == self.motion_anchor):
+            # process_qr 和 sync_from_qr 会重复设置同一个 QR 位置。
+            return
+        path = self.infer_motion_path(position)
+        if path and self.reveal_reconciled_corridor(path):
+            self.estimated_path.clear()
+        else:
+            # 路线不唯一或有未记录的移动：保留估算历史，不编造连接线。
+            self.archive_estimated_path()
+            if self.motion_legs:
+                print('Percurso não verificável; histórico mantido como estimado.')
+        self.motion_anchor = position
+        self.motion_legs.clear()
+        self.motion_trace_reliable = True
+
+    def reveal_path(self, path):
         if path is None:
             return
-
+        continuous = []
         for x, y in path:
-
-            if not self.in_bounds(x, y):
+            position = (x, y)
+            if not self.is_trace_walkable(position) or not self.mark_explored(x, y):
+                if continuous:
+                    self.reconciled_paths.append(continuous)
+                    continuous = []
                 continue
-
-            if not is_walkable(x, y):
-                continue
-
-            if self.is_exit_locked(x, y):
-                continue
-
-            if self.is_dynamic_obstacle(x, y):
-                continue
-
-            if self.mark_explored(x, y):
-
-                self.navigation_positions.add((x, y))
-
-                if (
-                    not self.visited_path
-                    or self.visited_path[-1] != (x, y)
-                ):
-                    self.visited_path.append((x, y))
+            self.navigation_positions.add(position)
+            if not self.visited_path or self.visited_path[-1] != position:
+                self.visited_path.append(position)
+            if continuous:
+                previous = continuous[-1]
+                distance = abs(previous[0] - x) + abs(previous[1] - y)
+                if distance == 0:
+                    continue
+                if distance != 1:
+                    self.reconciled_paths.append(continuous)
+                    continuous = []
+            continuous.append(position)
+        if continuous:
+            if not self.reconciled_paths or self.reconciled_paths[-1] != continuous:
+                self.reconciled_paths.append(continuous)
 
 
     # ==========================
@@ -1218,7 +1380,8 @@ class FogMap:
                 # 首次到达 QR4 时补全入口直线通道
 
         if (
-            qr_id == "QR4"
+            not self.physical_mode
+            and qr_id == "QR4"
             and self.last_qr == "START"
             and self.last_confirmed_position == START
             and robot_position == QR_STOP_POSITIONS["QR4"]
@@ -1462,6 +1625,19 @@ class FogMap:
 
                 return False
 
+        if confirmed:
+            if source in QR_POSITIONS or source in BOX_QRS:
+                self.reconcile_motion_trace(position)
+            elif source != "START":
+                # 其他确认方式没有二维码提供的固定参考。
+                self.archive_estimated_path()
+                self.motion_anchor = position
+                self.motion_legs.clear()
+                self.motion_trace_reliable = True
+
+        elif source == "AFTER_PUSH":
+            self.break_motion_trace()
+
         self.robot_position = position
 
         if heading is not None:
@@ -1502,6 +1678,14 @@ class FogMap:
     # ==========================
     # 更新估计位置
     # ==========================
+
+    def start_estimated_motion(self):
+        position = tuple(self.robot_position)
+        if not self.estimated_path:
+            self.estimated_path.append(position)
+        elif self.estimated_path[-1] != position:
+            self.archive_estimated_path()
+            self.estimated_path.append(position)
 
     def update_estimated_position(
         self,
@@ -1565,6 +1749,8 @@ class FogMap:
         source="UNKNOWN"
     ):
 
+        if source not in ("CONTINUOUS_MOVEMENT", "SEGMENT_INTERRUPTED", "TURN_CLEARANCE"):
+            self.break_motion_trace()
         self.position_valid = False
 
         self.position_source = source

@@ -62,6 +62,10 @@ QR5_ROTATE_HARD_THRESHOLD = 4700
 QR5_LEFT_FRONT_SWEEP_THRESHOLD = 5000  # QR5 right turn only; sensor 1 sweeps past the wall.
 QR5_ROTATE_CONFIRM_TIME = 0.10
 QR17_BOX_CONTACT_THRESHOLD = 5000  # Limited frontal-contact allowance, not a force measurement.
+QR17_TURN_CONTACT_THRESHOLD = 5200  # Only the initial QR17 right turn, not visual corrections.
+QR17_TURN_HARD_THRESHOLD = 5500
+QR17_TURN_CONFIRM_TIME = 0.15
+BOX_ALIGN_CONTACT_THRESHOLD = 5200  # Immediate limit for confirmed BOX_left micro-turns.
 PUSH_OBSTACLE_THRESHOLD = 4500
 
 
@@ -72,14 +76,15 @@ PUSH_OBSTACLE_THRESHOLD = 4500
 CELL_MOVE_TIME = 1.5
 
 TURN_90_TIME = 3.0
-QR4_TURN_90_TIME = 3.1 # Correct under-turn on the north-to-east turn toward QR5.
+BOX_RIGHT_TURN_90_TIME = 3.1 # Correct under-turn from BOX_right toward QR16 (west -> south).
+QR4_TURN_90_TIME = 3.0 # Correct under-turn on the north-to-east turn toward QR5.
 QR5_TURN_90_TIME = 3.0 # Reduce overshoot on the east-to-south turn toward QR7.
-QR7_TURN_90_TIME = 2.9 # Small correction for the south-to-east left turn toward QR8.
+QR7_TURN_90_TIME = 3.0 # Small correction for the south-to-east left turn toward QR8.
 QR8_TURN_90_TIME = 3.0
 
 # Desired physical displacement; timing must be calibrated with the loaded box.
 PUSH_TARGET_DISTANCE_CM = 15.0
-PUSH_TIME = 9.0  # Increased by 3 s after physical trials; actual distance needs measurement.
+PUSH_TIME = 11.0  # Increased by 3 s after physical trials; actual distance needs measurement.
 RETREAT_TIME = 0.9
 
 MAX_FORWARD_TIME = 15.0
@@ -506,14 +511,15 @@ class Robot:
     # 判断旋转时的障碍物
     # ==========================
 
-    def has_rotation_obstacle(self, direction=None, allow_box_contact=False):
+    def has_rotation_obstacle(self, direction=None, allow_box_contact=False, box_visual_correction=False):
         # 旋转过程中所有传感器均参与紧急碰撞保护
         values = self.get_proximity()
         if len(values) != SENSOR_COUNT:
             return True
         if allow_box_contact and direction in ("LEFT", "RIGHT"):
+            threshold = BOX_ALIGN_CONTACT_THRESHOLD if box_visual_correction else QR17_BOX_CONTACT_THRESHOLD
             return (max(values[i] for i in (0, 4, 5, 6)) >= ROTATE_THRESHOLD
-                    or max(values[i] for i in FRONT_SENSOR_IDS) >= QR17_BOX_CONTACT_THRESHOLD)
+                    or max(values[i] for i in FRONT_SENSOR_IDS) >= threshold)
         return max(values) >= ROTATE_THRESHOLD
 
 
@@ -748,7 +754,9 @@ class Robot:
         mechanism_check=None,
         on_progress=None,
         allow_box_contact=False,
-        qr5_rotation_filter=False
+        qr5_rotation_filter=False,
+        qr17_turn_contact=False,
+        box_visual_correction=False
     ):
 
         start = monotonic()
@@ -763,6 +771,11 @@ class Robot:
         progress_speed = 0.0
         equivalent_time = 0.0
         rotation_over_limit_since = None
+        if qr17_turn_contact and not (mode == "ROTATE" and direction == "RIGHT" and allow_box_contact):
+            raise ValueError("Contacto QR17 permitido apenas na rotação direita para a caixa.")
+        if box_visual_correction and not (mode == "ROTATE" and allow_box_contact
+                and direction in ("LEFT", "RIGHT") and not qr17_turn_contact):
+            raise ValueError("Correção visual requer rotação limitada junto da caixa.")
         front_start_values = None
 
         def account_motion():
@@ -927,9 +940,26 @@ class Robot:
                 elif mode == "ROTATE":
                     rotation_block_reason = None
                     blocked = self.has_rotation_obstacle(
-                        direction, allow_box_contact=allow_box_contact
+                        direction, allow_box_contact=allow_box_contact,
+                        box_visual_correction=box_visual_correction
                     )
-                    if qr5_rotation_filter and not allow_box_contact:
+                    if qr17_turn_contact:
+                        values = self.get_proximity()
+                        if (len(values) != SENSOR_COUNT
+                                or max(values[i] for i in (0, 4, 5, 6)) >= ROTATE_THRESHOLD
+                                or max(values[i] for i in FRONT_SENSOR_IDS) >= QR17_TURN_HARD_THRESHOLD):
+                            blocked = True
+                            rotation_block_reason = "QR17: limite imediato frontal 5500 ou exterior/traseiro 4500."
+                        elif max(values[i] for i in FRONT_SENSOR_IDS) >= QR17_TURN_CONTACT_THRESHOLD:
+                            now = monotonic()
+                            if rotation_over_limit_since is None:
+                                rotation_over_limit_since = now
+                            blocked = now - rotation_over_limit_since >= QR17_TURN_CONFIRM_TIME - 1e-9
+                            rotation_block_reason = "QR17: contacto frontal >= 5200 persistente durante 0.15 s."
+                        else:
+                            rotation_over_limit_since = None
+                            blocked = False
+                    elif qr5_rotation_filter and not allow_box_contact:
                         values = self.get_proximity()
                         # Outer and rear sensors retain immediate protection.
                         hard_block = (len(values) != SENSOR_COUNT
@@ -1777,7 +1807,9 @@ class Robot:
                           "Limite lateral:", QR5_PRETURN_SIDE_THRESHOLD)
                     return False
 
-            if self.has_rotation_obstacle(direction, allow_box_contact=allow_box_contact):
+            box_visual_correction = allow_box_contact and 0 < angle <= 5
+            if self.has_rotation_obstacle(direction, allow_box_contact=allow_box_contact,
+                                          box_visual_correction=box_visual_correction):
 
                 self.set_motion_result(BLOCKED)
 
@@ -1807,8 +1839,9 @@ class Robot:
             # 保留实际测试的旋转时间
             duration = calibrated_turn_time * angle / 90
             if allow_box_contact:
+                contact_limit = BOX_ALIGN_CONTACT_THRESHOLD if box_visual_correction else QR17_BOX_CONTACT_THRESHOLD
                 print("QR17/BOX_left: contacto frontal limitado com a caixa permitido; "
-                      f"limite frontal={QR17_BOX_CONTACT_THRESHOLD}, "
+                      f"limite frontal inicial={contact_limit}, "
                       f"laterais/traseiros={ROTATE_THRESHOLD}. Confirmar BOX_left após rodar.")
 
             if direction == "LEFT":
@@ -1843,6 +1876,8 @@ class Robot:
                 duration,
                 mode="ROTATE",
                 qr5_rotation_filter=qr5_rotation_filter,
+                qr17_turn_contact=(allow_box_contact and direction == "RIGHT" and angle == 90),
+                box_visual_correction=box_visual_correction,
                 allow_box_contact=allow_box_contact,
                 direction=direction,
                 cancelled=cancelled,

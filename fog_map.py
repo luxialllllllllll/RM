@@ -483,12 +483,25 @@ class FogMap:
                     return None
                 points.append(cell)
             if lateral:
-                points.append(destination)
+                # Include every lateral cell; never jump across walls or hide a gap.
+                sign = 1 if lateral > 0 else -1
+                end = points[-1]
+                for step in range(1, abs(lateral) + 1):
+                    cell = (end[0] - dy * sign * step, end[1] + dx * sign * step)
+                    if not self.is_trace_walkable(cell):
+                        return None
+                    points.append(cell)
             return points
 
         # 纯直线运动直接由 QR 两端校正，避免时间偏差造成中间缺格。
         if len(legs) == 1:
-            suffix = line_to_qr(origin, legs[0])
+            # QR13 moved left in the physical layout. Bridge the two-cell
+            # offset for display only, never promote it to a confirmed path.
+            qr8_to_qr13 = (allow_uncertain
+                and origin == QR_STOP_POSITIONS['QR8']
+                and destination == QR_STOP_POSITIONS['QR13']
+                and legs[0] == 0)
+            suffix = line_to_qr(origin, legs[0], 2 if qr8_to_qr13 else 1)
             return [origin] + suffix if suffix else None
 
         # 多次转向时仅接受与记录方向完全一致、且唯一的地图路线。

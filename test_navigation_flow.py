@@ -40,6 +40,30 @@ class TurnRobot:
 
 
 class FlowTests(unittest.TestCase):
+    def test_post_push_retreat_checks_clearance_with_bounded_pulses(self):
+        for scenario, expected, count in (('clear', True, 1), ('improves', True, 3),
+                                         ('stuck', False, 11), ('rear', False, 1),
+                                         ('missing', False, 1), ('failed', False, 2)):
+            with self.subTest(scenario=scenario):
+                fog = FogMap()
+                fog.has_key = fog.box_moved = True
+                nav = Navigation(heading=EAST)
+                calls = []
+                def values():
+                    if scenario == 'missing': return []
+                    if scenario == 'rear': return [0, 5110, 4607, 4449, 0, 4500, 0]
+                    if scenario == 'clear' or (scenario == 'improves' and len(calls) >= 3):
+                        return [0, 4300, 4100, 3900, 0, 0, 0]
+                    return [1324, 5110, 4607, 4449, 0, 0, 0]
+                async def retreat(*args, **kwargs):
+                    calls.append(kwargs['duration'])
+                    return not (scenario == 'failed' and len(calls) == 2)
+                nav.retreat_from_obstacle = retreat
+                result = run(nav.retreat_after_push(None, SimpleNamespace(get_proximity=values),
+                                                   fog, duration=.5))
+                self.assertEqual(result, expected)
+                self.assertEqual(calls, [.5] + [.1] * (count - 1))
+
     def test_post_push_turn_skips_duplicate_retreat_keeps_rotation_guard(self):
         fog = FogMap()
         fog.has_key = True
@@ -259,6 +283,23 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(robot.options['retreat_attempts'], 0)
         self.assertEqual(robot.options['pre_turn_retreat'], 0)
         self.assertFalse(robot.options['allow_box_contact'])
+        self.assertEqual(robot.options['turn_90_time'], motion.BOX_RIGHT_TURN_90_TIME)
+
+    def test_box_right_calibration_is_scoped_to_confirmed_left_turn(self):
+        from maze import BOX_right, WEST
+        for heading, direction, last_qr, valid in (
+                (WEST, 'RIGHT', 'BOX_right', True),
+                (EAST, 'LEFT', 'BOX_right', True),
+                (WEST, 'LEFT', 'QR16', True),
+                (WEST, 'LEFT', 'BOX_right', False)):
+            fog = FogMap()
+            fog.robot_position = BOX_right
+            fog.last_qr = last_qr
+            nav = Navigation(heading=heading)
+            nav.position_valid = valid
+            robot = TurnRobot()
+            run(nav.execute_turn(None, robot, fog, direction))
+            self.assertIsNone(robot.options['turn_90_time'])
 
     def test_in_place_turn_retains_rotation_protection(self):
         for value, expected in ((3700, True), (4500, False)):
@@ -381,12 +422,34 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]['mode'], 'ROTATE')
         self.assertTrue(calls[0]['allow_box_contact'])
+        self.assertTrue(calls[0]['qr17_turn_contact'])
         for sensor in (0, 4, 5, 6, 2):
             values = list(readings)
             values[sensor] = (motion.QR17_BOX_CONTACT_THRESHOLD if sensor == 2
                               else motion.ROTATE_THRESHOLD)
             node.v.prox.horizontal = values
             self.assertTrue(robot.has_rotation_obstacle('RIGHT', allow_box_contact=True))
+
+    def test_qr17_turn_contact_tolerance_keeps_other_protection(self):
+        for enabled, sensor, reading, expected in (
+                (True, 1, 5029, True), (False, 1, 5029, False),
+                (True, 1, 5200, False), (True, 2, 5500, False),
+                (True, 0, 4500, False), (True, 4, 4500, False),
+                (True, 5, 4500, False), (True, 6, 4500, False)):
+            with self.subTest(enabled=enabled, sensor=sensor, reading=reading):
+                clock = [0.0]
+                node = SimpleNamespace(set_variables=noop,
+                    v=SimpleNamespace(prox=SimpleNamespace(horizontal=[0]*7)))
+                async def sleep(dt):
+                    clock[0] += dt
+                    node.v.prox.horizontal[sensor] = reading
+                robot = motion.Robot(node)
+                with patch.object(motion, 'monotonic', lambda: clock[0]):
+                    result = run(robot.timed_move(SimpleNamespace(sleep=sleep), 70, -70,
+                        .5, mode='ROTATE', direction='RIGHT', allow_box_contact=True,
+                        qr17_turn_contact=enabled))
+                self.assertEqual(result, expected)
+                self.assertEqual(robot.last_command, (0, 0))
 
     def test_single_retreat_does_not_repeat_or_bypass_clearance(self):
         for blocked in (False, True):
@@ -410,6 +473,35 @@ class FlowTests(unittest.TestCase):
         fog.motion_anchor = QR_STOP_POSITIONS['QR14']
         fog.motion_legs = [(NORTH, 4.)]
         return fog
+
+    def test_qr8_to_shifted_qr13_fills_estimated_cells_without_revealing_map(self):
+        fog = FogMap()
+        fog.motion_anchor = QR_STOP_POSITIONS['QR8']
+        fog.motion_legs = [(NORTH, 6.)]
+        before = copy.deepcopy(fog.known_map)
+        older = [(10, 23), (10, 22)]
+        fog.estimated_history = [older]
+        fog.motion_history_start = 1
+        self.assertIsNone(fog.infer_motion_path(QR_STOP_POSITIONS['QR13']))
+        fog.reconcile_motion_trace(QR_STOP_POSITIONS['QR13'])
+        self.assertEqual(fog.known_map, before)
+        self.assertEqual(fog.estimated_history[0], older)
+        path = fog.estimated_history[-1]
+        self.assertEqual(path[0], QR_STOP_POSITIONS['QR8'])
+        self.assertEqual(path[-1], QR_STOP_POSITIONS['QR13'])
+        self.assertTrue(all((21, y) in path for y in range(2, 22)))
+        self.assertTrue(all(abs(a[0]-b[0])+abs(a[1]-b[1]) == 1 for a,b in zip(path,path[1:])))
+
+    def test_qr8_shifted_trace_rejects_wall_and_failed_turn(self):
+        for reason in ('wall', 'failed_turn'):
+            fog = FogMap()
+            fog.motion_anchor = QR_STOP_POSITIONS['QR8']
+            fog.motion_legs = [(NORTH, 6.)]
+            if reason == 'wall':
+                fog.known_map[2][20] = 0
+            else:
+                fog.invalidate_position('TURN_FAILED')
+            self.assertIsNone(fog.infer_motion_path(QR_STOP_POSITIONS['QR13'], allow_uncertain=True))
 
     def test_short_retreat_only_allows_estimated_connection(self):
         fog = self.trace()
@@ -548,9 +640,9 @@ class FlowTests(unittest.TestCase):
         for direction in ('LEFT', 'RIGHT'):
             for allowed, sensor, expected in ((False, None, False),
                     (True, None, True), (True, 5, False), (True, 2, False)):
-                values = [1659, 4944, 4114, 2513, 0, 0, 0]
+                values = [3396, 5116, 4542, 4292, 0, 0, 0]
                 if sensor is not None:
-                    values[sensor] = (motion.QR17_BOX_CONTACT_THRESHOLD
+                    values[sensor] = (motion.BOX_ALIGN_CONTACT_THRESHOLD
                                       if sensor == 2 else motion.ROTATE_THRESHOLD)
                 clock = [0.0]
                 async def sleep(dt): clock[0] += max(dt, 1e-8)
@@ -562,6 +654,22 @@ class FlowTests(unittest.TestCase):
                         angle=5, retreat_attempts=0, allow_box_contact=allowed))
                 self.assertEqual(result, expected)
                 self.assertEqual(robot.last_command, (0, 0))
+
+    def test_box_micro_turn_stops_on_new_contact_limit(self):
+        for sensor, limit in ((1, 5200), (0, 4500), (6, 4500)):
+            clock = [0.0]
+            node = SimpleNamespace(set_variables=noop,
+                v=SimpleNamespace(prox=SimpleNamespace(horizontal=[3396, 5116, 4542, 4292, 0, 0, 0])))
+            async def sleep(dt):
+                clock[0] += dt
+                if robot.last_command not in (None, (0, 0)):
+                    node.v.prox.horizontal[sensor] = limit
+            robot = motion.Robot(node)
+            with patch.object(motion, 'monotonic', lambda: clock[0]):
+                self.assertFalse(run(robot.rotate(SimpleNamespace(sleep=sleep), 'LEFT',
+                    angle=5, retreat_attempts=0, allow_box_contact=True)))
+            self.assertTrue(robot.rotation_started)
+            self.assertEqual(robot.last_command, (0, 0))
 
     def test_final_box_alignment_uses_limited_contact(self):
         from puzzle import Puzzle, ALIGN, CHECK_PUSH

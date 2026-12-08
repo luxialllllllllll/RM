@@ -11,12 +11,14 @@ from robot import (
     QR4_TURN_90_TIME,
     QR7_TURN_90_TIME,
     QR8_TURN_90_TIME,
+    BOX_RIGHT_TURN_90_TIME,
     MAX_TURN_RETREATS,
     MAX_FORWARD_TIME,
     CELL_MOVE_TIME,
     MAX_SEGMENT_TIME,
     MAX_MOVE_TIME
 )
+from robot import ROTATE_THRESHOLD
 from maze import QR_STOP_POSITIONS, BOX_right
 
 
@@ -75,6 +77,9 @@ MAX_CONTINUOUS_CELLS = 6
 
 # 两次二维码定位之间允许的最大估计步数
 MAX_ESTIMATED_STEPS = 6
+POST_PUSH_RETREAT_STEP = 0.10
+POST_PUSH_RETREAT_ATTEMPTS = 10
+POST_PUSH_FRONT_CLEARANCE = 4400
 
 
 # ==========================
@@ -405,6 +410,7 @@ class Navigation:
                 )
                 else QR5_TURN_90_TIME if qr5_right_turn
                 else QR7_TURN_90_TIME if at_qr7 and direction == "LEFT"
+                else BOX_RIGHT_TURN_90_TIME if at_box_right_left
                 else QR8_TURN_90_TIME if qr8_left_turn else None
             )
 
@@ -1814,7 +1820,7 @@ class Navigation:
             "A afastar o robô da caixa."
         )
 
-        return await self.retreat_from_obstacle(
+        success = await self.retreat_from_obstacle(
             client,
             robot,
             fog_map,
@@ -1822,6 +1828,33 @@ class Navigation:
             cancelled=cancelled,
             on_update=on_update
         )
+        if not success:
+            return False
+        for attempt in range(POST_PUSH_RETREAT_ATTEMPTS + 1):
+            if self.is_cancelled(cancelled):
+                self.last_result = CANCELLED
+                return False
+            values = robot.get_proximity()
+            if len(values) != 7:
+                self.last_result = "SENSOR_ERROR"
+                return False
+            print("Afastamento após empurrar: sensores [0..6]:", values)
+            if max(values[i] for i in (0, 4, 5, 6)) >= ROTATE_THRESHOLD:
+                self.last_result = BLOCKED
+                print("Afastamento bloqueado: obstáculo exterior/traseiro.")
+                return False
+            if max(values[1:4]) < POST_PUSH_FRONT_CLEARANCE:
+                return True
+            if attempt == POST_PUSH_RETREAT_ATTEMPTS:
+                self.last_result = BLOCKED
+                print("Afastamento limitado concluído sem margem para rodar; verificar a caixa.")
+                return False
+            print(f"Ajuste após empurrar: {attempt + 1}/{POST_PUSH_RETREAT_ATTEMPTS}, "
+                  f"{POST_PUSH_RETREAT_STEP:.2f} s.")
+            if not await self.retreat_from_obstacle(
+                    client, robot, fog_map, duration=POST_PUSH_RETREAT_STEP,
+                    cancelled=cancelled, on_update=on_update):
+                return False
 
 
     # ==========================

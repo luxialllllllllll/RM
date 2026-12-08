@@ -8,6 +8,7 @@ from robot import (
     TURN_RETREAT_TIME,
     QR13_TURN_RETREAT_TIME,
     QR5_TURN_90_TIME,
+    QR4_TURN_90_TIME,
     QR7_TURN_90_TIME,
     QR8_TURN_90_TIME,
     MAX_TURN_RETREATS,
@@ -286,10 +287,16 @@ class Navigation:
         fog_map,
         direction,
         cancelled=None,
-        on_update=None
+        on_update=None,
+        after_push_retreat=False
     ):
 
         direction = direction.upper()
+
+        if after_push_retreat and not (
+                fog_map.has_key and self.heading_valid
+                and self.heading == EAST and direction == "RIGHT"):
+            raise ValueError("Rotação após afastamento: requer chave e direção este -> sul.")
 
         if direction not in (
             "LEFT",
@@ -367,7 +374,7 @@ class Navigation:
             )
             retreat_required = (
                 pre_turn_retreat > 0 or short_pre_turn_retreat > 0
-                or (not (at_box_right_left or at_qr7 or at_qr5) and robot.needs_turn_retreat())
+                or (not (after_push_retreat or at_box_right_left or at_qr7 or at_qr5) and robot.needs_turn_retreat())
             )
             retreat_duration = TURN_RETREAT_TIME
             at_qr13 = (
@@ -391,7 +398,12 @@ class Navigation:
                 and direction == "RIGHT"
             )
             turn_90_time = (
-                QR5_TURN_90_TIME if qr5_right_turn
+                QR4_TURN_90_TIME if (
+                    self.position_valid
+                    and tuple(fog_map.robot_position) == QR_STOP_POSITIONS["QR4"]
+                    and self.heading == NORTH and direction == "RIGHT"
+                )
+                else QR5_TURN_90_TIME if qr5_right_turn
                 else QR7_TURN_90_TIME if at_qr7 and direction == "LEFT"
                 else QR8_TURN_90_TIME if qr8_left_turn else None
             )
@@ -418,7 +430,7 @@ class Navigation:
                 on_update=on_update,
                 retreat_duration=retreat_duration,
                 pre_turn_retreat=pre_turn_retreat,
-                retreat_attempts=0 if (at_qr17_right or at_box_right_left or at_qr7 or at_qr5) else 1 if at_qr13 else MAX_TURN_RETREATS,
+                retreat_attempts=0 if (after_push_retreat or at_qr17_right or at_box_right_left or at_qr7 or at_qr5) else 1 if at_qr13 else MAX_TURN_RETREATS,
                 turn_90_time=turn_90_time,
                 short_pre_turn_retreat=short_pre_turn_retreat,
                 qr5_rotation_filter=qr5_right_turn,

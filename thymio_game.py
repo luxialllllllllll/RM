@@ -1066,7 +1066,7 @@ class ThymioGame:
     # 执行90度转向
     # ==========================
 
-    async def turn(self, direction):
+    async def turn(self, direction, after_push_retreat=False):
 
         await self.robot.stop()
 
@@ -1083,7 +1083,8 @@ class ThymioGame:
             self.fog_map,
             direction,
             cancelled=self.cancelled,
-            on_update=self.motion_update
+            on_update=self.motion_update,
+            after_push_retreat=after_push_retreat
         )
 
         if not success:
@@ -2302,7 +2303,7 @@ class ThymioGame:
         # 后退后右转朝南
 
         success = await self.turn(
-            "RIGHT"
+            "RIGHT", after_push_retreat=True
         )
 
         if not success:

@@ -59,6 +59,7 @@ BOX_CONTACT_THRESHOLD = 3500
 REAR_THRESHOLD = 4500
 ROTATE_THRESHOLD = 4500
 QR5_ROTATE_HARD_THRESHOLD = 4700
+QR5_LEFT_FRONT_SWEEP_THRESHOLD = 5000  # QR5 right turn only; sensor 1 sweeps past the wall.
 QR5_ROTATE_CONFIRM_TIME = 0.10
 QR17_BOX_CONTACT_THRESHOLD = 5000  # Limited frontal-contact allowance, not a force measurement.
 PUSH_OBSTACLE_THRESHOLD = 4500
@@ -71,9 +72,10 @@ PUSH_OBSTACLE_THRESHOLD = 4500
 CELL_MOVE_TIME = 1.5
 
 TURN_90_TIME = 3.0
-QR5_TURN_90_TIME = 3.0 # Small correction for the east-to-south turn toward QR7.
-QR7_TURN_90_TIME = 3.1 # Small correction for the south-to-east left turn toward QR8.
-QR8_TURN_90_TIME = 3.1
+QR4_TURN_90_TIME = 3.1 # Correct under-turn on the north-to-east turn toward QR5.
+QR5_TURN_90_TIME = 3.0 # Reduce overshoot on the east-to-south turn toward QR7.
+QR7_TURN_90_TIME = 2.9 # Small correction for the south-to-east left turn toward QR8.
+QR8_TURN_90_TIME = 3.0
 
 # Desired physical displacement; timing must be calibrated with the loaded box.
 PUSH_TARGET_DISTANCE_CM = 15.0
@@ -761,6 +763,7 @@ class Robot:
         progress_speed = 0.0
         equivalent_time = 0.0
         rotation_over_limit_since = None
+        front_start_values = None
 
         def account_motion():
             nonlocal progress_clock, equivalent_time
@@ -862,8 +865,17 @@ class Robot:
 
                 # 普通前进
                 if mode == "FRONT":
+                    front_values = self.get_proximity()
+                    if front_start_values is None:
+                        front_start_values = front_values
+                        print("Início do avanço: sensores [0..6]:", front_start_values,
+                              "limite frontal:", self.forward_stop_threshold)
 
                     if self.is_close_to_wall():
+                        # Capture the triggering sample before stopping changes the pose/readings.
+                        trigger_values = self.get_proximity()
+                        trigger_command = self.last_command
+                        elapsed = max(0.0, monotonic() - motion_started) if motion_started is not None else 0.0
 
                         await self.stop()
                         self.latch_wall_stop()
@@ -875,6 +887,17 @@ class Robot:
 
                         print("Obstáculo frontal.", "Sensores [0..6]:", self.get_proximity(),
                               "Limite frontal:", self.forward_stop_threshold)
+                        if len(trigger_values) == SENSOR_COUNT:
+                            triggered = [i for i in FRONT_SENSOR_IDS
+                                         if trigger_values[i] >= self.forward_stop_threshold]
+                            print("Diagnóstico da paragem: sensores ativos [0..6]=", trigger_values,
+                                  "índices acima do limite=", triggered,
+                                  "central[2]=", trigger_values[2],
+                                  "motores antes de parar=", trigger_command,
+                                  f"tempo em movimento={elapsed:.2f} s.")
+                            if triggered and CENTER_SENSOR_ID not in triggered:
+                                print("Limiar atingido apenas na frente oblíqua [1/3]; "
+                                      "parede lateral ou aproximação oblíqua possível, não confirmada.")
 
                         return False
 
@@ -911,7 +934,8 @@ class Robot:
                         # Outer and rear sensors retain immediate protection.
                         hard_block = (len(values) != SENSOR_COUNT
                             or max(values[i] for i in (0, 4, 5, 6)) >= ROTATE_THRESHOLD
-                            or max(values[i] for i in FRONT_SENSOR_IDS) >= QR5_ROTATE_HARD_THRESHOLD)
+                            or values[1] >= QR5_LEFT_FRONT_SWEEP_THRESHOLD
+                            or max(values[i] for i in (2, 3)) >= QR5_ROTATE_HARD_THRESHOLD)
                         if hard_block:
                             blocked = True
                             if len(values) != SENSOR_COUNT:
@@ -920,13 +944,18 @@ class Robot:
                                 rotation_block_reason = (
                                     f"QR5: proteção exterior/traseira imediata, limite={ROTATE_THRESHOLD}."
                                 )
+                            elif values[1] >= QR5_LEFT_FRONT_SWEEP_THRESHOLD:
+                                rotation_block_reason = (
+                                    f"QR5: proteção esquerda frontal, sensor[1]={values[1]}, "
+                                    f"limite={QR5_LEFT_FRONT_SWEEP_THRESHOLD}."
+                                )
                             else:
-                                sensor_id = max(FRONT_SENSOR_IDS, key=lambda i: values[i])
+                                sensor_id = max((2, 3), key=lambda i: values[i])
                                 rotation_block_reason = (
                                     f"QR5: proteção frontal imediata, sensor[{sensor_id}]={values[sensor_id]}, "
                                     f"limite={QR5_ROTATE_HARD_THRESHOLD}."
                                 )
-                        elif max(values[i] for i in FRONT_SENSOR_IDS) >= ROTATE_THRESHOLD:
+                        elif max(values[i] for i in (2, 3)) >= ROTATE_THRESHOLD:
                             now = monotonic()
                             if rotation_over_limit_since is None:
                                 rotation_over_limit_since = now
@@ -1832,6 +1861,7 @@ class Robot:
                 "Sensores frontais após rotação:",
                 self.get_front_proximity()
             )
+            print("Sensores completos após rotação [0..6]:", self.get_proximity())
 
             return True
 

@@ -40,6 +40,31 @@ class TurnRobot:
 
 
 class FlowTests(unittest.TestCase):
+    def test_post_push_turn_skips_duplicate_retreat_keeps_rotation_guard(self):
+        fog = FogMap()
+        fog.has_key = True
+        nav = Navigation(heading=EAST)
+        fake = TurnRobot()
+        fake.needs_turn_retreat = lambda: True
+        self.assertTrue(run(nav.execute_turn(None, fake, fog, 'RIGHT',
+                                              after_push_retreat=True)))
+        self.assertEqual(fake.options['retreat_attempts'], 0)
+        self.assertFalse(fake.options['allow_box_contact'])
+        for values, expected in (([3375, 3566, 3260, 0, 0, 0, 0], True),
+                                 ([0, 0, 3566, 0, 0, 0, 0], True),
+                                 ([0, 4500, 0, 0, 0, 0, 0], False)):
+            node = SimpleNamespace(v=SimpleNamespace(prox=SimpleNamespace(horizontal=values)),
+                                   set_variables=noop)
+            robot = motion.Robot(node)
+            modes = []
+            async def move(*args, **kwargs):
+                modes.append(kwargs['mode'])
+                return True
+            robot.timed_move = move
+            self.assertEqual(run(robot.rotate(SimpleNamespace(sleep=noop), 'RIGHT',
+                                              retreat_attempts=0)), expected)
+            self.assertEqual(modes, ['ROTATE'] if expected else [])
+
     def test_shifted_mechanism_and_new_exit_marker(self):
         from maze import (BOX, BOX_right, BOX_left, BOX_FINAL, ROBOT_AFTER_PUSH,
                           QR_POSITIONS, SOUTH, validate_map, is_walkable)
@@ -140,13 +165,17 @@ class FlowTests(unittest.TestCase):
 
     def test_qr5_rotation_filters_only_brief_frontal_excess(self):
         cases = [
-            ('brief', True, lambda t: 4510 if .05 <= t < .10 else 3300, 1, True),
-            ('sustained', True, lambda t: 4510, 1, False),
-            ('hard', True, lambda t: 4700, 1, False),
+            ('brief', True, lambda t: 4510 if .05 <= t < .10 else 3300, 2, True),
+            ('sustained', True, lambda t: 4510, 2, False),
+            ('hard', True, lambda t: 4700, 2, False),
+            ('qr5_left_sweep', True, lambda t: 4786, 1, True),
+            ('qr5_left_below_limit', True, lambda t: 4999, 1, True),
+            ('qr5_left_limit', True, lambda t: 5000, 1, False),
+            ('right_front', True, lambda t: 4786, 3, False),
             ('outer', True, lambda t: 4510, 0, False),
             ('rear', True, lambda t: 4510, 5, False),
             ('normal', False, lambda t: 4510, 1, False),
-            ('reset', True, lambda t: 4510 if int(round(t / .05)) % 2 else 3300, 1, True),
+            ('reset', True, lambda t: 4510 if int(round(t / .05)) % 2 else 3300, 2, True),
         ]
         for name, enabled, reading, sensor, expected in cases:
             with self.subTest(name=name):
@@ -282,6 +311,17 @@ class FlowTests(unittest.TestCase):
         self.turn('QR13', robot)
         self.assertEqual(robot.options['retreat_duration'], .1)
         self.assertEqual(robot.options['retreat_attempts'], 1)
+
+    def test_qr4_correction_only_applies_to_north_right_turn(self):
+        for heading, direction, expected in (
+                (NORTH, 'RIGHT', motion.QR4_TURN_90_TIME),
+                (NORTH, 'LEFT', None), (EAST, 'RIGHT', None)):
+            fog = FogMap()
+            fog.robot_position = QR_STOP_POSITIONS['QR4']
+            nav = Navigation(heading=heading)
+            robot = TurnRobot()
+            run(nav.execute_turn(None, robot, fog, direction))
+            self.assertEqual(robot.options['turn_90_time'], expected)
 
     def test_qr7_correction_only_applies_to_south_left_turn(self):
         for heading, direction in ((SOUTH, 'RIGHT'), (EAST, 'LEFT')):

@@ -3,6 +3,7 @@ import cv2
 
 from time import monotonic
 from math import ceil
+from robot import PUSH_TIME
 
 from maze import (
     ROWS,
@@ -47,7 +48,7 @@ CELL_SIZE = 17
 
 POPUP_DURATION = 5.0
 
-PUSH_DURATION = 40.0
+PUSH_DURATION = PUSH_TIME
 
 
 # ==========================
@@ -73,6 +74,7 @@ WALL_COLOR = (66, 75, 90)
 REVEALED_COLOR = (193, 205, 220)
 
 EXPLORED_COLOR = (65, 130, 180)
+ESTIMATED_CELL_COLOR = (55, 88, 112)
 
 GRID_COLOR = (43, 53, 68)
 
@@ -324,6 +326,8 @@ class GameUI:
         self.popup_color = QR_COLOR
 
         self.popup_until = 0.0
+
+        self.popup_priority = 0
 
         # 最近一次二维码及游戏事件
 
@@ -664,8 +668,17 @@ class GameUI:
         title,
         message,
         duration=POPUP_DURATION,
-        color=QR_COLOR
+        color=QR_COLOR,
+        priority=2
     ):
+
+        # Background navigation notices must not replace an unread QR clue.
+        if (self.popup_title is not None
+                and monotonic() < self.popup_until
+                and priority < self.popup_priority):
+            return
+
+        self.popup_priority = priority
 
         self.popup_title = str(title)
 
@@ -679,6 +692,8 @@ class GameUI:
 
 
     def clear_popup(self):
+
+        self.popup_priority = 0
 
         self.popup_title = None
 
@@ -721,7 +736,7 @@ class GameUI:
 
             color = MECHANISM_COLOR
 
-        elif qr_id in ("QR15", "QR18"):
+        elif qr_id in ("QR15", "QR18", "QR19"):
 
             color = EXIT_COLOR
 
@@ -729,7 +744,8 @@ class GameUI:
             title,
             message,
             duration=POPUP_DURATION,
-            color=color
+            color=color,
+            priority=1
         )
 
 
@@ -795,7 +811,10 @@ class GameUI:
             data.get("title", "Informação"),
             data.get("message", ""),
             duration,
-            color
+            color,
+            priority=2 if event in (
+                "PUSH_FAILED", "BLOCKED", "EXIT_LOCKED", "FINISHED"
+            ) else 0
         )
 
 
@@ -962,7 +981,8 @@ class GameUI:
 
                     duration=4.0,
 
-                    color=TARGET_COLOR
+                    color=TARGET_COLOR,
+                    priority=0
                 )
 
         # 箱子移动完成
@@ -1365,6 +1385,16 @@ class GameUI:
             EXPLORED: EXPLORED_COLOR
         }
 
+        # 只补画已记录运动经过的格子，不显示整张静态底图。
+        # 估算足迹仅用于显示，不作为 A* 的已知可通行道路。
+        motion_paths = list(getattr(fog_map, "estimated_history", []))
+        motion_paths.append(getattr(fog_map, "estimated_path", []) or [])
+        motion_paths.extend(getattr(fog_map, "reconciled_paths", []))
+        motion_cells = {
+            tuple(position) for path in motion_paths for position in path
+            if self.valid_position(position)
+        }
+
         # 绘制地图格子
 
         for y in range(ROWS):
@@ -1377,6 +1407,10 @@ class GameUI:
                     value,
                     UNKNOWN_COLOR
                 )
+                # 已解锁的格子也显示估算足迹；否则 QR5 短退后的路线
+                # 只有橙色线，格子仍是浅灰。仅着色记录的格子，不改地图。
+                if value in (UNKNOWN, REVEALED) and (x, y) in motion_cells:
+                    color = ESTIMATED_CELL_COLOR
 
                 # 未解锁出口显示红色
 
@@ -1714,7 +1748,7 @@ class GameUI:
 
                 color = MECHANISM_COLOR
 
-            elif qr_id in ("QR15", "QR18"):
+            elif qr_id in ("QR15", "QR18", "QR19"):
 
                 color = EXIT_COLOR
 

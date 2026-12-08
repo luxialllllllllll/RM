@@ -169,6 +169,20 @@ CLUES = {
     # 第六阶段：寻找出口
     # ==========================
 
+    "QR19": {
+        "type": "EXIT_HINT",
+        "direction": "EAST",
+        "action": "FIND_EXIT",
+        "next_qr": "QR15",
+        "requires_key": True,
+        "unlock_region": False,
+        "title": "Caminho para a saída",
+        "message": (
+            "Com a chave obtida, segue pelo corredor para leste. "
+            "Procura QR15 para validar a chave e sair do labirinto."
+        )
+    },
+
     "QR18": {
         "type": "EXIT_HINT",
         "direction": "NORTH",

@@ -4,7 +4,7 @@ import qrcode
 
 from maze import QR_POSITIONS
 
-from clues import CLUES, encode
+from clues import CLUES
 
 
 # ==========================
@@ -13,7 +13,7 @@ from clues import CLUES, encode
 
 OUTPUT_DIR = Path(__file__).resolve().parent / "qrcodes"
 
-BOX_SIZE = 12
+BOX_SIZE = 24
 
 BORDER = 4
 
@@ -71,7 +71,8 @@ def create_payload(qr_id):
     # 统一使用 clues.py 中定义的内容
     # 不在这里重复定义机关线索
 
-    return encode(qr_id)
+    # 只编码编号，完整提示和动作由本地 CLUES 提供。
+    return qr_id
 
 
 # ==========================
@@ -88,6 +89,8 @@ def generate_qr(content, filename):
     qr = qrcode.QRCode(
 
         version=None,
+        # QR19's automatic mask is not decoded reliably by our OpenCV build.
+        mask_pattern=0 if content == "QR19" else None,
 
         error_correction=(
             qrcode.constants.ERROR_CORRECT_M

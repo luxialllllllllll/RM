@@ -117,6 +117,8 @@ class FogMap:
         self.motion_anchor = START
         self.motion_legs = []
         self.motion_trace_reliable = True
+        self.motion_trace_reconstructable = True
+        self.motion_history_start = 0
         self.explored = set()
 
         # 二维码记录
@@ -439,20 +441,23 @@ class FogMap:
             self.estimated_history.append(list(self.estimated_path))
             self.estimated_path.clear()
 
-    def break_motion_trace(self):
+    def break_motion_trace(self, allow_reconstruction=False):
         # 保护后退、推箱子和失败的旋转等没有完整方向记录。
         # 不把这些动作前后的估算轨迹拼成一条已确认路线。
         self.archive_estimated_path()
         self.motion_trace_reliable = False
+        self.motion_trace_reconstructable &= allow_reconstruction
 
-    def infer_motion_path(self, destination):
+    def infer_motion_path(self, destination, allow_uncertain=False):
         # 使用 QR 两端位置与实际下发的直线运动方向重建路线。
         # 不运行 A* 猜测历史；多个候选时保持估算状态。
         origin = tuple(self.motion_anchor)
         destination = tuple(destination)
-        if (not self.motion_trace_reliable or not self.motion_legs
+        if ((not self.motion_trace_reliable and not allow_uncertain) or not self.motion_legs
                 or not self.is_trace_walkable(origin)
                 or not self.is_trace_walkable(destination)):
+            return None
+        if allow_uncertain and not self.motion_trace_reconstructable:
             return None
 
         if origin == destination:
@@ -565,14 +570,23 @@ class FogMap:
         path = self.infer_motion_path(position)
         if path and self.reveal_reconciled_corridor(path):
             self.estimated_path.clear()
+            del self.estimated_history[self.motion_history_start:]
         else:
             # 路线不唯一或有未记录的移动：保留估算历史，不编造连接线。
             self.archive_estimated_path()
+            # 短退等动作使历史失去确认资格，但唯一的方向一致路线
+            # 仍可作为显示用估算线，不能用于解锁地图或导航。
+            estimated_connection = self.infer_motion_path(position, allow_uncertain=True)
+            if estimated_connection:
+                del self.estimated_history[self.motion_history_start:]
+                self.estimated_history.append(estimated_connection)
             if self.motion_legs:
                 print('Percurso não verificável; histórico mantido como estimado.')
         self.motion_anchor = position
         self.motion_legs.clear()
         self.motion_trace_reliable = True
+        self.motion_trace_reconstructable = True
+        self.motion_history_start = len(self.estimated_history)
 
     def reveal_path(self, path):
         if path is None:
@@ -1470,7 +1484,7 @@ class FogMap:
         # QR18：出口辅助定位
         # ==========================
 
-        elif qr_id == "QR18":
+        elif qr_id in ("QR18", "QR19"):
 
             if self.has_key:
 
@@ -1634,6 +1648,8 @@ class FogMap:
                 self.motion_anchor = position
                 self.motion_legs.clear()
                 self.motion_trace_reliable = True
+                self.motion_trace_reconstructable = True
+                self.motion_history_start = len(self.estimated_history)
 
         elif source == "AFTER_PUSH":
             self.break_motion_trace()
@@ -1749,8 +1765,8 @@ class FogMap:
         source="UNKNOWN"
     ):
 
-        if source not in ("CONTINUOUS_MOVEMENT", "SEGMENT_INTERRUPTED", "TURN_CLEARANCE"):
-            self.break_motion_trace()
+        if source not in ("CONTINUOUS_MOVEMENT", "SEGMENT_INTERRUPTED", "TURN_CLEARANCE", "TURN_NOT_STARTED"):
+            self.break_motion_trace(allow_reconstruction=source == "TURN_RETREAT")
         self.position_valid = False
 
         self.position_source = source

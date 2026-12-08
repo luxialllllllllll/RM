@@ -1,5 +1,6 @@
 from time import monotonic
 from math import isfinite
+from pathlib import Path
 
 
 # ==========================
@@ -12,7 +13,13 @@ SLOW_SPEED = 50
 PUSH_SPEED = 60
 
 TURN_RETREAT_SPEED = 100
-TURN_RETREAT_TIME = 0.9
+TURN_RETREAT_TIME = 0.4
+QR13_TURN_RETREAT_TIME = 0.1
+QR5_TURN_RETREAT_TIME = 0.3
+QR5_TURN_RETREAT_EXTRA_STEP = 0.1
+# 0.3 秒初始短退 + 最多 6 次 0.1 秒补退，总上限 0.9 秒。
+QR5_TURN_RETREAT_EXTRA_ATTEMPTS = 6
+QR5_PRETURN_SIDE_THRESHOLD = 3800
 MAX_TURN_RETREATS = 3
 
 
@@ -36,7 +43,9 @@ SENSOR_COUNT = 7
 # ==========================
 
 # 保留实际测试的扫码停车距离
-OBSTACLE_THRESHOLD = 3000
+OBSTACLE_THRESHOLD = 3200
+QR5_STOP_THRESHOLD = 3400
+QR7_STOP_THRESHOLD = 3400
 
 # 正常前进减速阈值
 SLOW_THRESHOLD = 1200
@@ -49,6 +58,9 @@ BOX_CONTACT_THRESHOLD = 3500
 
 REAR_THRESHOLD = 4500
 ROTATE_THRESHOLD = 4500
+QR5_ROTATE_HARD_THRESHOLD = 4700
+QR5_ROTATE_CONFIRM_TIME = 0.10
+QR17_BOX_CONTACT_THRESHOLD = 5000  # Limited frontal-contact allowance, not a force measurement.
 PUSH_OBSTACLE_THRESHOLD = 4500
 
 
@@ -58,10 +70,15 @@ PUSH_OBSTACLE_THRESHOLD = 4500
 
 CELL_MOVE_TIME = 1.5
 
-TURN_90_TIME = 3.25
+TURN_90_TIME = 3.0
+QR5_TURN_90_TIME = 3.0 # Small correction for the east-to-south turn toward QR7.
+QR7_TURN_90_TIME = 3.1 # Small correction for the south-to-east left turn toward QR8.
+QR8_TURN_90_TIME = 3.1
 
-PUSH_TIME = 40.0
-RETREAT_TIME = 0.5
+# Desired physical displacement; timing must be calibrated with the loaded box.
+PUSH_TARGET_DISTANCE_CM = 15.0
+PUSH_TIME = 9.0  # Increased by 3 s after physical trials; actual distance needs measurement.
+RETREAT_TIME = 0.9
 
 MAX_FORWARD_TIME = 15.0
 MAX_MOVE_TIME = 3.5
@@ -117,7 +134,10 @@ class Robot:
 
     def __init__(self, node):
 
+        print(f"Robot source: {Path(__file__).resolve()} | QR5 clearance v2")
+        print("QR5/QR7: rotação no local, sem recuo automático.")
         self.node = node
+        self.forward_stop_threshold = OBSTACLE_THRESHOLD
 
         self.last_command = None
         self.last_motion_result = None
@@ -138,6 +158,7 @@ class Robot:
 
         # 记录旋转时是否发生保护后退
         self.rotation_retreated = False
+        self.rotation_started = False
 
         # 连续路径运动记录
         self.segment_cells = 0
@@ -405,7 +426,7 @@ class Robot:
         values = self.get_proximity()
         if len(values) != SENSOR_COUNT:
             return True
-        return (values[CENTER_SENSOR_ID] >= OBSTACLE_THRESHOLD
+        return (max(values[i] for i in FRONT_SENSOR_IDS) >= self.forward_stop_threshold
                 or max(values[i] for i in SIDE_SENSOR_IDS) >= SIDE_OBSTACLE_THRESHOLD)
 
 
@@ -415,13 +436,19 @@ class Robot:
 
     def is_close_to_wall(self):
 
-        value = self.get_front_value()
+        # 斜着接近二维码墙面时，前侧传感器可能比中央更早靠墙。
+        values = self.get_front_proximity()
 
-        if value is None:
+        if len(values) != len(FRONT_SENSOR_IDS):
 
             return False
 
-        return value >= OBSTACLE_THRESHOLD
+        return max(values) >= self.forward_stop_threshold
+
+    def configure_forward_stop(self, approaching_qr5=False, approaching_qr7=False):
+        self.forward_stop_threshold = (
+            QR5_STOP_THRESHOLD if approaching_qr5
+            else QR7_STOP_THRESHOLD if approaching_qr7 else OBSTACLE_THRESHOLD)
 
 
     # ==========================
@@ -477,10 +504,15 @@ class Robot:
     # 判断旋转时的障碍物
     # ==========================
 
-    def has_rotation_obstacle(self, direction=None):
+    def has_rotation_obstacle(self, direction=None, allow_box_contact=False):
         # 旋转过程中所有传感器均参与紧急碰撞保护
         values = self.get_proximity()
-        return len(values) != SENSOR_COUNT or max(values) >= ROTATE_THRESHOLD
+        if len(values) != SENSOR_COUNT:
+            return True
+        if allow_box_contact and direction in ("LEFT", "RIGHT"):
+            return (max(values[i] for i in (0, 4, 5, 6)) >= ROTATE_THRESHOLD
+                    or max(values[i] for i in FRONT_SENSOR_IDS) >= QR17_BOX_CONTACT_THRESHOLD)
+        return max(values) >= ROTATE_THRESHOLD
 
 
     # ==========================
@@ -488,14 +520,9 @@ class Robot:
     # ==========================
 
     def has_push_obstacle(self):
-
-        value = self.get_rear_value()
-
-        if value is None:
-
-            return True
-
-        return value >= PUSH_OBSTACLE_THRESHOLD
+        values = self.get_proximity()
+        return (len(values) != SENSOR_COUNT
+                or max(values[i] for i in (0, 4, 5, 6)) >= PUSH_OBSTACLE_THRESHOLD)
 
 
     # ==========================
@@ -516,16 +543,16 @@ class Robot:
         values = self.get_proximity()
         if len(values) != SENSOR_COUNT:
             return 0
-        front = values[CENTER_SENSOR_ID]
+        front = max(values[i] for i in FRONT_SENSOR_IDS)
         side = max(values[i] for i in SIDE_SENSOR_IDS)
-        if front >= OBSTACLE_THRESHOLD or side >= SIDE_OBSTACLE_THRESHOLD:
+        if front >= self.forward_stop_threshold or side >= SIDE_OBSTACLE_THRESHOLD:
             return 0
         if front <= SLOW_THRESHOLD:
             speed = SPEED
         else:
             ratio = (OBSTACLE_THRESHOLD - front) / (OBSTACLE_THRESHOLD - SLOW_THRESHOLD)
             speed = SLOW_SPEED + (SPEED - SLOW_SPEED) * max(0.0, min(1.0, ratio))
-        if side >= SIDE_SLOW_THRESHOLD:
+        if side >= SIDE_SLOW_THRESHOLD or front >= OBSTACLE_THRESHOLD:
             speed = min(speed, SLOW_SPEED)
         return int(speed)
 
@@ -585,9 +612,8 @@ class Robot:
 
             return False
 
-        speed = self.calculate_smooth_speed(
-            target_speed
-        )
+        # 加速平滑处理，减速立即服从传感器给出的速度上限。
+        speed = min(target_speed, self.calculate_smooth_speed(target_speed))
 
         return await self.forward(speed)
 
@@ -718,7 +744,9 @@ class Robot:
         direction=None,
         on_update=None,
         mechanism_check=None,
-        on_progress=None
+        on_progress=None,
+        allow_box_contact=False,
+        qr5_rotation_filter=False
     ):
 
         start = monotonic()
@@ -728,10 +756,24 @@ class Robot:
 
         # 只从电机指令成功发出后计时，停车等待不计入路线。
         motion_started = None
+        adaptive_front = mode == "FRONT" and left == right and left > 0
+        progress_clock = None
+        progress_speed = 0.0
+        equivalent_time = 0.0
+        rotation_over_limit_since = None
+
+        def account_motion():
+            nonlocal progress_clock, equivalent_time
+            now = monotonic()
+            if progress_clock is not None:
+                equivalent_time += max(0.0, now - progress_clock) * progress_speed / SPEED
+            progress_clock = now
 
         def report_progress(completed=False):
             if on_progress is None or motion_started is None:
                 return True
+            if adaptive_front:
+                return on_progress(min(duration, equivalent_time) / CELL_MOVE_TIME) is not False
             elapsed = duration if completed else min(
                 duration, max(0.0, monotonic() - motion_started))
             return on_progress(elapsed / CELL_MOVE_TIME) is not False
@@ -751,6 +793,7 @@ class Robot:
                 "FRONT",
                 "REAR",
                 "ROTATE",
+                "BOX_APPROACH",
                 "PUSH"
             ):
 
@@ -769,7 +812,20 @@ class Robot:
 
                 raise ValueError("Duração inválida.")
 
-            while monotonic() - start < duration:
+            # 前进按速度累计路程；独立超时避免减速后无限行驶。
+            deadline_duration = MAX_FORWARD_TIME if adaptive_front else duration
+            while True:
+                if adaptive_front:
+                    account_motion()
+                if (adaptive_front and equivalent_time >= duration - 1e-9) or (
+                    not adaptive_front and monotonic() - start >= duration
+                ):
+                    break
+                if adaptive_front and monotonic() - start >= deadline_duration:
+                    await self.stop()
+                    report_progress()
+                    self.set_motion_result(TIMEOUT, start)
+                    return False
 
                 # 在安全检查前记录上一控制周期已经执行的运动。
                 if not report_progress():
@@ -817,7 +873,8 @@ class Robot:
                             start
                         )
 
-                        print("Obstáculo frontal.")
+                        print("Obstáculo frontal.", "Sensores [0..6]:", self.get_proximity(),
+                              "Limite frontal:", self.forward_stop_threshold)
 
                         return False
 
@@ -845,10 +902,46 @@ class Robot:
 
                 # 原地旋转
                 elif mode == "ROTATE":
+                    rotation_block_reason = None
+                    blocked = self.has_rotation_obstacle(
+                        direction, allow_box_contact=allow_box_contact
+                    )
+                    if qr5_rotation_filter and not allow_box_contact:
+                        values = self.get_proximity()
+                        # Outer and rear sensors retain immediate protection.
+                        hard_block = (len(values) != SENSOR_COUNT
+                            or max(values[i] for i in (0, 4, 5, 6)) >= ROTATE_THRESHOLD
+                            or max(values[i] for i in FRONT_SENSOR_IDS) >= QR5_ROTATE_HARD_THRESHOLD)
+                        if hard_block:
+                            blocked = True
+                            if len(values) != SENSOR_COUNT:
+                                rotation_block_reason = "QR5: dados dos sensores incompletos."
+                            elif max(values[i] for i in (0, 4, 5, 6)) >= ROTATE_THRESHOLD:
+                                rotation_block_reason = (
+                                    f"QR5: proteção exterior/traseira imediata, limite={ROTATE_THRESHOLD}."
+                                )
+                            else:
+                                sensor_id = max(FRONT_SENSOR_IDS, key=lambda i: values[i])
+                                rotation_block_reason = (
+                                    f"QR5: proteção frontal imediata, sensor[{sensor_id}]={values[sensor_id]}, "
+                                    f"limite={QR5_ROTATE_HARD_THRESHOLD}."
+                                )
+                        elif max(values[i] for i in FRONT_SENSOR_IDS) >= ROTATE_THRESHOLD:
+                            now = monotonic()
+                            if rotation_over_limit_since is None:
+                                rotation_over_limit_since = now
+                                print("QR5: excesso frontal ligeiro; a confirmar durante 0.10 s.")
+                            blocked = now - rotation_over_limit_since >= QR5_ROTATE_CONFIRM_TIME - 1e-9
+                            if blocked:
+                                rotation_block_reason = (
+                                    f"QR5: excesso frontal persistente, limite={ROTATE_THRESHOLD}, "
+                                    f"duração mínima={QR5_ROTATE_CONFIRM_TIME:.2f} s."
+                                )
+                        else:
+                            rotation_over_limit_since = None
+                            blocked = False
 
-                    if self.has_rotation_obstacle(
-                        direction
-                    ):
+                    if blocked:
 
                         await self.stop()
 
@@ -857,9 +950,21 @@ class Robot:
                             start
                         )
 
-                        print("Rotação bloqueada.")
+                        if rotation_block_reason:
+                            print(rotation_block_reason)
+                        print("Rotação bloqueada durante o movimento.",
+                              "Sensores [0..6]:", self.get_proximity(),
+                              "Limite base:", ROTATE_THRESHOLD)
 
                         return False
+
+                elif mode == "BOX_APPROACH":
+                    if self.has_push_obstacle():
+                        self.set_motion_result(BLOCKED, start)
+                        return False
+                    if self.has_box_contact():
+                        self.set_motion_result(COMPLETED, start)
+                        return True
 
                 # 推箱子
                 elif mode == "PUSH":
@@ -913,11 +1018,21 @@ class Robot:
 
                         return False
 
-                # 定时运动保持原始速度
-                # 不改变已测试的旋转及推箱子参数
+                command_left, command_right = left, right
+                if adaptive_front:
+                    target_speed = min(left, self.calculate_forward_speed())
+                    if target_speed <= 0:
+                        await self.stop()
+                        result = OBSTACLE if self.is_close_to_wall() else BLOCKED
+                        if result == OBSTACLE:
+                            self.latch_wall_stop()
+                        self.set_motion_result(result, start)
+                        return False
+                    command_left = command_right = target_speed
+                # 转向、后退、推箱子保持原来的定时速度。
                 success = await self.move(
-                    left,
-                    right
+                    command_left,
+                    command_right
                 )
 
                 if not success:
@@ -929,18 +1044,24 @@ class Robot:
 
                     return False
 
+                if mode == "ROTATE":
+                    self.rotation_started = True
+
                 if motion_started is None:
                     motion_started = monotonic()
-                    # 定时网格移动从电机命令成功后开始计算。
-                    if on_progress is not None:
-                        start = motion_started
+                    # 短退/转向也必须从指令发送完成后计时，不能扣掉通信耗时。
+                    start = motion_started
+
+                if adaptive_front:
+                    account_motion()
+                    progress_speed = command_left
 
                 self.notify_update(on_update)
 
-                remaining = (
-                    duration
-                    - (monotonic() - start)
-                )
+                remaining = deadline_duration - (monotonic() - start)
+                if adaptive_front:
+                    remaining = min(remaining, max(0.0, duration - equivalent_time)
+                                    * SPEED / progress_speed)
 
                 if remaining > 0:
 
@@ -1337,13 +1458,15 @@ class Robot:
         self,
         client,
         cancelled=None,
-        on_update=None
+        on_update=None,
+        duration=TURN_RETREAT_TIME,
+        max_attempts=MAX_TURN_RETREATS
     ):
 
         try:
 
             for attempt in range(
-                MAX_TURN_RETREATS
+                max_attempts
             ):
 
                 if self.is_cancelled(cancelled):
@@ -1382,7 +1505,7 @@ class Robot:
                 print(
                     f"A recuar para rodar: "
                     f"{attempt + 1}/"
-                    f"{MAX_TURN_RETREATS}"
+                    f"{max_attempts}"
                 )
 
                 # 保守记录位置可能发生变化
@@ -1392,7 +1515,7 @@ class Robot:
                     client,
                     -TURN_RETREAT_SPEED,
                     -TURN_RETREAT_SPEED,
-                    TURN_RETREAT_TIME,
+                    duration,
                     mode="REAR",
                     cancelled=cancelled,
                     on_update=on_update
@@ -1461,10 +1584,33 @@ class Robot:
         angle=90,
         cancelled=None,
         clearance_confirmed=False,
-        on_update=None
+        on_update=None,
+        retreat_duration=TURN_RETREAT_TIME,
+        pre_turn_retreat=0.0,
+        retreat_attempts=MAX_TURN_RETREATS,
+        turn_90_time=None,
+        short_pre_turn_retreat=0.0,
+        allow_box_contact=False,
+        qr5_rotation_filter=False
     ):
 
         self.rotation_retreated = False
+        self.rotation_started = False
+
+        if qr5_rotation_filter and (direction != "RIGHT" or angle != 90 or allow_box_contact):
+            raise ValueError("Filtro QR5 permitido apenas na rotação de 90 graus à direita.")
+
+        if allow_box_contact and (
+                not ((direction == "RIGHT" and angle == 90)
+                     or (direction in ("LEFT", "RIGHT") and 0 < angle <= 5))
+                or pre_turn_retreat > 0 or short_pre_turn_retreat > 0):
+            raise ValueError("Contacto da caixa: apenas QR17 ou correção visual até 5 graus.")
+
+        calibrated_turn_time = TURN_90_TIME if turn_90_time is None else turn_90_time
+        if not isfinite(short_pre_turn_retreat) or not 0 <= short_pre_turn_retreat <= MAX_MOVE_TIME:
+            raise ValueError("Tempo de recuo inválido.")
+        if not isfinite(calibrated_turn_time) or not 0 < calibrated_turn_time <= MAX_MOVE_TIME:
+            raise ValueError("Tempo de rotação inválido.")
 
         if direction not in ("LEFT", "RIGHT"):
 
@@ -1500,8 +1646,66 @@ class Robot:
 
                 return False
 
+            # QR17: one bounded preparation pulse; do not inherit QR5 retries.
+            if short_pre_turn_retreat > 0:
+                print(f"Recuo único antes de rodar: {short_pre_turn_retreat:.2f} segundos.")
+                self.rotation_retreated = True
+                success = await self.timed_move(
+                    client, -TURN_RETREAT_SPEED, -TURN_RETREAT_SPEED,
+                    short_pre_turn_retreat, mode="REAR", cancelled=cancelled,
+                    on_update=on_update
+                )
+                if not success:
+                    return False
+                print("Sensores após recuo único [0..6]:", self.get_proximity())
+
+            # 指定位置先短退，再按传感器做有上限的补退。
+            elif pre_turn_retreat > 0:
+                print(f"Recuo curto antes de rodar: {pre_turn_retreat:.2f} segundos.")
+                self.rotation_retreated = True
+                success = await self.timed_move(
+                    client, -TURN_RETREAT_SPEED, -TURN_RETREAT_SPEED,
+                    pre_turn_retreat, mode="REAR", cancelled=cancelled,
+                    on_update=on_update
+                )
+                if not success:
+                    return False
+
+                print("Sensores após recuo curto [0..6]:", self.get_proximity())
+                # 短退后只做有限的小幅补退，避免一次退得过远。
+                for attempt in range(QR5_TURN_RETREAT_EXTRA_ATTEMPTS):
+                    if not self.sensors_available():
+                        self.set_motion_result(SENSOR_ERROR)
+                        return False
+                    # 中央距离够用时，前方斜向传感器仍可能阻止转向。
+                    # 后方障碍由 REAR 运动保护处理，不以继续后退解除。
+                    proximity = self.get_proximity()
+                    needs_extra = (
+                        self.needs_turn_retreat()
+                        or max(proximity[:5]) >= ROTATE_THRESHOLD
+                        or max(proximity[1], proximity[3]) >= QR5_PRETURN_SIDE_THRESHOLD
+                    )
+                    print(f"QR5 clearance check {attempt + 1}: "
+                          f"needs_extra={needs_extra}, sensors={self.get_proximity()}, "
+                          f"side_limit={QR5_PRETURN_SIDE_THRESHOLD}")
+                    if not needs_extra:
+                        break
+                    print(
+                        f"Ajuste curto de recuo: {attempt + 1}/"
+                        f"{QR5_TURN_RETREAT_EXTRA_ATTEMPTS}, "
+                        f"{QR5_TURN_RETREAT_EXTRA_STEP:.2f} segundos."
+                    )
+                    success = await self.timed_move(
+                        client, -TURN_RETREAT_SPEED, -TURN_RETREAT_SPEED,
+                        QR5_TURN_RETREAT_EXTRA_STEP, mode="REAR",
+                        cancelled=cancelled, on_update=on_update
+                    )
+                    if not success:
+                        return False
+                    print("Sensores após ajuste [0..6]:", self.get_proximity())
+
             # 大角度旋转前检查保护距离
-            if angle >= 45:
+            elif angle >= 45 and retreat_attempts > 0 and not allow_box_contact:
 
                 if self.needs_turn_retreat():
 
@@ -1513,7 +1717,9 @@ class Robot:
                     success = await self.retreat_for_turn(
                         client,
                         cancelled=cancelled,
-                        on_update=on_update
+                        on_update=on_update,
+                        duration=retreat_duration,
+                        max_attempts=retreat_attempts
                     )
 
                     if not success:
@@ -1533,29 +1739,48 @@ class Robot:
 
                 return False
 
-            if self.has_rotation_obstacle(direction):
+            if pre_turn_retreat > 0:
+                proximity = self.get_proximity()
+                if max(proximity[1], proximity[3]) >= QR5_PRETURN_SIDE_THRESHOLD:
+                    self.set_motion_result(BLOCKED)
+                    print("QR5: margem lateral insuficiente após recuo limitado.",
+                          "Sensores [0..6]:", proximity,
+                          "Limite lateral:", QR5_PRETURN_SIDE_THRESHOLD)
+                    return False
+
+            if self.has_rotation_obstacle(direction, allow_box_contact=allow_box_contact):
 
                 self.set_motion_result(BLOCKED)
 
-                print("Rotação bloqueada.")
+                print("Rotação bloqueada antes do movimento.",
+                      "Sensores [0..6]:", self.get_proximity(),
+                      "Limite:", ROTATE_THRESHOLD)
 
                 return False
 
             if (
                 angle >= 45
+                and retreat_attempts > 0
+                and not allow_box_contact
                 and self.needs_turn_retreat()
             ):
 
                 self.set_motion_result(BLOCKED)
 
                 print(
-                    "Distância frontal insuficiente."
+                    "Distância frontal insuficiente.",
+                    "Sensores [0..6]:", self.get_proximity(),
+                    "Limite:", TURN_CLEARANCE_THRESHOLD
                 )
 
                 return False
 
             # 保留实际测试的旋转时间
-            duration = TURN_90_TIME * angle / 90
+            duration = calibrated_turn_time * angle / 90
+            if allow_box_contact:
+                print("QR17/BOX_left: contacto frontal limitado com a caixa permitido; "
+                      f"limite frontal={QR17_BOX_CONTACT_THRESHOLD}, "
+                      f"laterais/traseiros={ROTATE_THRESHOLD}. Confirmar BOX_left após rodar.")
 
             if direction == "LEFT":
 
@@ -1588,6 +1813,8 @@ class Robot:
                 right,
                 duration,
                 mode="ROTATE",
+                qr5_rotation_filter=qr5_rotation_filter,
+                allow_box_contact=allow_box_contact,
                 direction=direction,
                 cancelled=cancelled,
                 on_update=on_update
@@ -1716,27 +1943,19 @@ class Robot:
         on_update=None
     ):
 
-        if self.is_close_to_wall():
-
-            await self.stop()
-
-            return True
-
-        success = await self.timed_move(
+        # Called only after visual confirmation. A fixed short pulse bridges
+        # the ordinary wall-stop threshold and the box-contact threshold.
+        if not isfinite(duration) or not 0 < duration <= 0.15:
+            raise ValueError("Aproximação da caixa limitada a 0.15 segundos.")
+        return await self.timed_move(
             client,
             SLOW_SPEED,
             SLOW_SPEED,
             duration,
-            mode="FRONT",
+            mode="BOX_APPROACH",
             cancelled=cancelled,
             on_update=on_update
         )
-
-        if self.is_close_to_wall():
-
-            return True
-
-        return success
 
 
     # ==========================

@@ -9,6 +9,7 @@ from maze import (
 )
 
 from clues import get_clue
+from robot import PUSH_TIME
 
 
 # ==========================
@@ -21,14 +22,14 @@ MAX_ALIGN_ATTEMPTS = 20
 SEARCH_ANGLE = 15
 ALIGN_ANGLE = 5
 
-ALIGN_TOLERANCE = 0.08
+ALIGN_TOLERANCE = 0.15  # Normalized to half the image width; avoid unnecessary extra turns.
 
 ALIGN_CONFIRMATIONS = 2
 
 SCAN_INTERVAL = 0.2
 SCAN_TIMEOUT = 3.0
 
-PUSH_DURATION = 40.0
+PUSH_DURATION = PUSH_TIME
 
 RETREAT_DURATION = 0.5
 
@@ -794,7 +795,8 @@ class Puzzle:
         robot,
         camera,
         cancelled=None,
-        clearance_confirmed=False
+        clearance_confirmed=False,
+        on_update=None
     ):
 
         if self.state != ALIGN:
@@ -809,6 +811,8 @@ class Puzzle:
         self.align_confirmations = 0
 
         missing_frames = 0
+        last_frame_id = camera.get_frame_id()
+        stale_frames = 0
 
         try:
 
@@ -821,17 +825,28 @@ class Puzzle:
                 await robot.stop()
 
                 await client.sleep(SCAN_INTERVAL)
+                if on_update is not None:
+                    on_update()
 
                 # 对准期间仍然要求靠近箱子
 
-                if not robot.has_obstacle():
+                if not robot.sensors_available() or robot.has_push_obstacle():
+                    return self.fail("Obstáculo lateral/traseiro durante o alinhamento.")
+                if not robot.has_box_contact():
 
                     return self.fail(
                         "A caixa deixou de estar "
                         "na zona de proximidade."
                     )
 
-                frame = camera.read()
+                frame, frame_id = camera.read_with_id()
+                if frame_id <= last_frame_id:
+                    stale_frames += 1
+                    if stale_frames >= 10:
+                        return self.fail("Imagem da caixa sem atualização.")
+                    continue
+                last_frame_id = frame_id
+                stale_frames = 0
 
                 if frame is None:
 
@@ -839,7 +854,7 @@ class Puzzle:
 
                 else:
 
-                    detection = camera.detect_qr(frame)
+                    detection = camera.detect_qr(frame, expected="BOX_left")
 
                 if (
                     detection is None
@@ -861,9 +876,12 @@ class Puzzle:
 
                 missing_frames = 0
 
-                error = float(
-                    detection["error_x"]
-                )
+                try:
+                    error = float(detection.get("error_x", float('nan')))
+                except (TypeError, ValueError):
+                    error = float('nan')
+                if not -1.0 <= error <= 1.0:
+                    return self.fail("Posição visual de BOX_left inválida.")
 
                 # 二维码位于图像中心附近
 
@@ -901,8 +919,12 @@ class Puzzle:
                     direction,
                     angle=ALIGN_ANGLE,
                     cancelled=cancelled,
-                    clearance_confirmed=clearance_confirmed
+                    clearance_confirmed=clearance_confirmed,
+                    retreat_attempts=0,
+                    allow_box_contact=True,
+                    on_update=on_update
                 )
+                last_frame_id = camera.get_frame_id()
 
                 self.align_attempts += 1
 
@@ -1037,8 +1059,7 @@ class Puzzle:
 
         try:
 
-            # 实际电机控制交给 robot.py
-            # robot.py 必须使用40秒推动参数
+            # Motor and mission use the same calibrated duration.
 
             success = await robot.push_box(
                 client,
@@ -1048,9 +1069,7 @@ class Puzzle:
                 on_update=on_update
             )
 
-            self.push_elapsed = (
-                monotonic() - self.push_started_at
-            )
+            self.push_elapsed = robot.push_elapsed
 
             self.push_started_at = None
 
@@ -1064,10 +1083,8 @@ class Puzzle:
                     "Movimento da caixa interrompido."
                 )
 
-            # 防止旧版 robot.py 只推动0.8秒
-            # 却被错误判断为任务完成
-
-            if self.push_elapsed < self.push_duration - 0.5:
+            # Exclude UI/stopping delays from the required motion duration.
+            if self.push_elapsed < self.push_duration - 1e-6:
 
                 return self.fail(
                     "Tempo de movimento insuficiente."

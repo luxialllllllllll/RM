@@ -5,11 +5,18 @@ from robot import (
     BLOCKED,
     TIMEOUT,
     RETREAT_TIME,
+    TURN_RETREAT_TIME,
+    QR13_TURN_RETREAT_TIME,
+    QR5_TURN_90_TIME,
+    QR7_TURN_90_TIME,
+    QR8_TURN_90_TIME,
+    MAX_TURN_RETREATS,
     MAX_FORWARD_TIME,
     CELL_MOVE_TIME,
     MAX_SEGMENT_TIME,
     MAX_MOVE_TIME
 )
+from maze import QR_STOP_POSITIONS, BOX_right
 
 
 # ==========================
@@ -333,8 +340,60 @@ class Navigation:
             # 使用独立的转向保护阈值
             # 不再使用普通前进减速阈值
 
+            at_qr5 = (
+                self.position_valid
+                and tuple(fog_map.robot_position) == QR_STOP_POSITIONS["QR5"]
+                and self.heading == EAST
+            )
+            pre_turn_retreat = 0.0
+            at_qr17_right = (
+                self.position_valid
+                and tuple(fog_map.robot_position) == QR_STOP_POSITIONS["QR17"]
+                and self.heading == NORTH
+                and direction == "RIGHT"
+            )
+            short_pre_turn_retreat = 0.0
+            at_box_right_left = (
+                self.position_valid
+                and getattr(fog_map, "last_qr", None) == "BOX_right"
+                and tuple(fog_map.robot_position) == BOX_right
+                and self.heading == WEST
+                and direction == "LEFT"
+            )
+            at_qr7 = (
+                self.position_valid
+                and tuple(fog_map.robot_position) == QR_STOP_POSITIONS["QR7"]
+                and self.heading == SOUTH
+            )
             retreat_required = (
-                robot.needs_turn_retreat()
+                pre_turn_retreat > 0 or short_pre_turn_retreat > 0
+                or (not (at_box_right_left or at_qr7 or at_qr5) and robot.needs_turn_retreat())
+            )
+            retreat_duration = TURN_RETREAT_TIME
+            at_qr13 = (
+                self.position_valid
+                and tuple(fog_map.robot_position) == QR_STOP_POSITIONS["QR13"]
+                and self.heading == NORTH
+            )
+            if at_qr13:
+                retreat_duration = QR13_TURN_RETREAT_TIME
+
+            qr8_left_turn = (
+                self.position_valid
+                and tuple(fog_map.robot_position) == QR_STOP_POSITIONS["QR8"]
+                and self.heading == EAST
+                and direction == "LEFT"
+            )
+            qr5_right_turn = (
+                self.position_valid
+                and tuple(fog_map.robot_position) == QR_STOP_POSITIONS["QR5"]
+                and self.heading == EAST
+                and direction == "RIGHT"
+            )
+            turn_90_time = (
+                QR5_TURN_90_TIME if qr5_right_turn
+                else QR7_TURN_90_TIME if at_qr7 and direction == "LEFT"
+                else QR8_TURN_90_TIME if qr8_left_turn else None
             )
 
             if retreat_required:
@@ -356,7 +415,15 @@ class Navigation:
                 direction,
                 angle=90,
                 cancelled=cancelled,
-                on_update=on_update
+                on_update=on_update,
+                retreat_duration=retreat_duration,
+                pre_turn_retreat=pre_turn_retreat,
+                retreat_attempts=0 if (at_qr17_right or at_box_right_left or at_qr7 or at_qr5) else 1 if at_qr13 else MAX_TURN_RETREATS,
+                turn_90_time=turn_90_time,
+                short_pre_turn_retreat=short_pre_turn_retreat,
+                qr5_rotation_filter=qr5_right_turn,
+                allow_box_contact=(at_qr17_right
+                    and getattr(fog_map, "last_qr", None) == "QR17")
             )
 
             self.last_result = (
@@ -375,22 +442,25 @@ class Navigation:
                 fog_map.clear_planned_path()
 
                 print(
-                    "Recuo durante a rotação."
+                    "Recuo de preparação antes da rotação."
                 )
 
             if not success:
 
-                self.heading_valid = False
+                rotation_started = getattr(robot, "rotation_started", True)
+                if rotation_started:
+                    self.heading_valid = False
 
                 self.invalidate_position(
                     fog_map,
-                    source="TURN_FAILED"
+                    source="TURN_FAILED" if rotation_started else "TURN_NOT_STARTED"
                 )
 
                 fog_map.clear_planned_path()
 
                 print(
-                    "Rotação interrompida."
+                    "Rotação interrompida." if rotation_started
+                    else "Rotação não iniciada; orientação anterior mantida."
                 )
 
                 return False
@@ -995,6 +1065,11 @@ class Navigation:
                 )
 
             # 前进或后退前的障碍物检测
+            robot.configure_forward_stop(
+                not backward and self.heading == EAST
+                and getattr(fog_map, "last_qr", None) == "QR4",
+                approaching_qr7=(not backward and self.heading == SOUTH
+                    and getattr(fog_map, "last_qr", None) == "QR5"))
 
             if backward:
 
@@ -1342,6 +1417,10 @@ class Navigation:
 
             # 已经到达停车位置时
             # 不再启动电机
+            robot.configure_forward_stop(self.heading == EAST
+                and getattr(fog_map, "last_qr", None) == "QR4",
+                approaching_qr7=(self.heading == SOUTH
+                    and getattr(fog_map, "last_qr", None) == "QR5"))
 
             if robot.can_scan_at_wall():
                 robot.latch_wall_stop()

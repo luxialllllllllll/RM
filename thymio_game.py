@@ -1,4 +1,8 @@
 from time import monotonic
+from time import time_ns
+from pathlib import Path
+import json
+import cv2
 import traceback
 
 from tdmclient import ClientAsync
@@ -10,6 +14,8 @@ from maze import (
     BOX_FINAL,
     ROBOT_AFTER_PUSH,
     QR_STOP_POSITIONS,
+    QR_HEADINGS,
+    EAST,
     NORMAL_QRS,
     INITIAL_HEADING
 )
@@ -29,8 +35,8 @@ from fog_map import FogMap
 from exploration import Exploration
 from navigation import Navigation
 from path_planner import PathPlanner
-from puzzle import Puzzle
-from ui import GameUI
+from puzzle import Puzzle, ALIGN_TOLERANCE
+from ui_process import ProcessGameUI as GameUI
 
 from clues import (
     get_clue,
@@ -66,7 +72,7 @@ MAX_EXPLORATION_STEPS = 150
 
 MAX_PUZZLE_ATTEMPTS = 2
 
-BOX_ALIGNMENT_ERROR = 0.08
+BOX_ALIGNMENT_ERROR = ALIGN_TOLERANCE
 
 AFTER_PUSH_RETREAT_TIME = 0.5
 
@@ -204,6 +210,7 @@ class ThymioGame:
 
         self.puzzle_index = 0
         self.puzzle_active = False
+        self.seeking_qr13 = False
         self.puzzle_attempts = 0
 
         self.push_started = False
@@ -404,8 +411,10 @@ class ThymioGame:
     # 运动过程中的界面更新
     # ==========================
     def motion_update(self, *args, **kwargs):
-        # 摄像头线程负责获取画面，移动中不解码二维码
+        # 只投递限频快照；pygame 绘制/帧率等待在独立进程中执行。
         self.detection = None
+        if self.ui is None or not self.ui.wants_frame():
+            return
         self.update_camera()
         self.render()
 
@@ -657,7 +666,8 @@ class ThymioGame:
 
         # 进入扫码前需要墙壁检测，停车后的阈值波动不取消扫码。
 
-        if not self.robot.can_scan_at_wall():
+        box_search = expected == "BOX_left" and self.puzzle_active and self.expected_qr == "BOX_left"
+        if not box_search and not self.robot.can_scan_at_wall():
 
             print(
                 "Distância insuficiente "
@@ -666,7 +676,8 @@ class ThymioGame:
 
             return None
 
-        self.robot.latch_wall_stop()
+        if not box_search:
+            self.robot.latch_wall_stop()
         self.state = "SCANNING"
         self.detection = None
 
@@ -845,6 +856,25 @@ class ThymioGame:
                 if isinstance(confirmed, dict):
 
                     self.detection = confirmed
+                    # 保存实际识别帧和码内文本，区分贴码错误与摄像头延迟。
+                    print(f"Conteúdo QR original: {confirmed.get('raw')!r}; frame={frame_id}")
+                    try:
+                        evidence_dir = Path(__file__).resolve().parent / "qr_diagnostics"
+                        evidence_dir.mkdir(exist_ok=True)
+                        evidence = evidence_dir / f"{time_ns()}_{confirmed['id']}"
+                        if not cv2.imwrite(str(evidence.with_suffix('.png')), frame):
+                            raise OSError("Não foi possível guardar a imagem QR.")
+                        evidence.with_suffix('.json').write_text(
+                            json.dumps({
+                                "id": confirmed['id'], "raw": confirmed.get('raw'),
+                                "frame_id": frame_id, "method": confirmed.get('method'),
+                                "previous_qr": self.fog_map.last_qr,
+                                "heading_before_sync": self.navigation.heading,
+                            }, ensure_ascii=False, indent=2), encoding="utf-8"
+                        )
+                        print(f"Imagem QR guardada: {evidence.with_suffix('.png')}")
+                    except (OSError, cv2.error) as error:
+                        print(f"Falha ao guardar diagnóstico QR: {error}")
 
                     print("============================")
 
@@ -989,6 +1019,7 @@ class ThymioGame:
         # 首次直行到达QR4后补全入口通道
 
         self.robot.clear_wall_stop()
+        self.robot.configure_forward_stop(False)
         self.last_detection_id = qr_id
 
         self.first_qr_found = True
@@ -1152,6 +1183,11 @@ class ThymioGame:
             await self.robot.stop()
             self.stop_reason = BLOCKED
             return BLOCKED
+        self.robot.configure_forward_stop(
+            self.navigation.get_heading() == "EAST"
+            and self.fog_map.last_qr == "QR4",
+            approaching_qr7=(self.navigation.get_heading() == "SOUTH"
+                and self.fog_map.last_qr == "QR5"))
         if self.robot.can_scan_at_wall():
             await self.robot.stop()
             self.robot.latch_wall_stop()
@@ -1523,6 +1559,18 @@ class ThymioGame:
 
         self.render()
 
+        # QR8 后沿北向通道寻找机关入口，直到读到 QR13 才切换任务。
+        if qr_id == "QR8" and not self.fog_map.has_key:
+            self.clear_path()
+            self.seeking_qr13 = True
+            self.set_expected_qr("QR13")
+            success = await self.face_direction(get_direction("QR8"))
+            if not success:
+                return False
+            self.state = "SEEK_QR13"
+            self.detection = None
+            return True
+
         # 重新计算已知地图中的路径
 
         path = self.update_path()
@@ -1630,6 +1678,7 @@ class ThymioGame:
             )
 
         self.puzzle_active = True
+        self.seeking_qr13 = False
         self.puzzle_index = 1
         self.puzzle_attempts = 0
 
@@ -1828,6 +1877,41 @@ class ThymioGame:
     # 执行机关任务
     # ==========================
 
+    async def face_box_before_approach(self):
+        """Require the actual box marker before any forward search movement."""
+        for attempt in range(7):
+            detection = await self.scan_near_qr(expected="BOX_left")
+            if self.cancelled():
+                return False
+            if not isinstance(detection, dict) or detection.get("id") != "BOX_left":
+                await self.block("BOX_left não confirmado. Aproximação à caixa cancelada.")
+                return False
+            try:
+                error = float(detection.get("error_x", float('nan')))
+            except (TypeError, ValueError):
+                error = float('nan')
+            if not -1.0 <= error <= 1.0:
+                await self.block("Posição visual de BOX_left inválida.")
+                return False
+            if self.is_box_aligned(detection):
+                print(f"BOX_left alinhado: desvio={error:+.3f}, tolerância={BOX_ALIGNMENT_ERROR:.2f}.")
+                return True
+            if attempt == 6:
+                break
+            # Small in-place corrections only; no retreat or blind forward move.
+            success = await self.robot.rotate(
+                self.client, "RIGHT" if error > 0 else "LEFT", angle=5,
+                retreat_attempts=0, cancelled=self.cancelled,
+                on_update=self.motion_update, allow_box_contact=True
+            )
+            self.navigation.invalidate_position(self.fog_map, source="BOX_ALIGNMENT")
+            if not success:
+                self.navigation.heading_valid = False
+                await self.motion_failed("Correção visual para BOX_left interrompida.")
+                return False
+        await self.block("BOX_left não centrado. Aproximação à caixa cancelada.")
+        return False
+
     async def puzzle_step(self):
 
         if not self.puzzle_active:
@@ -1845,7 +1929,28 @@ class ThymioGame:
             f"A procurar: {self.expected_qr}"
         )
 
-        result = await self.advance_to_obstacle()
+        if self.expected_qr == "BOX_left":
+            # At most 1 second of low-speed approach, with visual checks
+            # before every pulse. Never use ordinary wall-avoidance here.
+            for attempt in range(11):
+                if not await self.face_box_before_approach():
+                    return
+                if not self.robot.sensors_available() or self.robot.has_push_obstacle():
+                    await self.block("Aproximação da caixa bloqueada pelos sensores.")
+                    return
+                if self.robot.has_box_contact():
+                    break
+                if attempt == 10:
+                    await self.block("Caixa sem contacto após aproximação limitada.")
+                    return
+                if not await self.robot.approach_box(
+                        self.client, duration=.1, cancelled=self.cancelled,
+                        on_update=self.motion_update):
+                    await self.motion_failed("Aproximação à caixa interrompida.")
+                    return
+            result = OBSTACLE
+        else:
+            result = await self.advance_to_obstacle()
 
         if result == CANCELLED:
 
@@ -1938,7 +2043,8 @@ class ThymioGame:
             self.client,
             self.robot,
             self.camera,
-            cancelled=self.cancelled
+            cancelled=self.cancelled,
+            on_update=self.motion_update
         )
 
         if not success:
@@ -2205,14 +2311,14 @@ class ThymioGame:
         self.state = "REPLANNING"
 
         self.set_expected_qr(
-            "QR16"
+            "QR19"
         )
 
         self.show_event(
             "REPLANNING"
         )
 
-        # 重新寻找QR16恢复定位
+        # 重新寻找QR19恢复定位
 
         result = await self.advance_to_obstacle()
 
@@ -2223,20 +2329,20 @@ class ThymioGame:
             )
 
         detection = await self.scan_near_qr(
-            expected="QR16"
+            expected="QR19"
         )
 
-        if detection is None:
+        if not isinstance(detection, dict) or detection.get("id") != "QR19":
 
             await self.block(
-                "QR16 não encontrado após "
+                "QR19 não encontrado após "
                 "o movimento da caixa."
             )
 
             return False
 
         success = await self.localize_from_qr(
-            "QR16"
+            "QR19"
         )
 
         if not success:
@@ -2248,7 +2354,9 @@ class ThymioGame:
 
             return False
 
-        # QR16在出口阶段只用于定位
+        self.ui.show_clue("QR19")
+
+        # QR19 提供出口线索并恢复定位
 
         self.puzzle.state = "RELOCALIZING"
 
@@ -2361,16 +2469,16 @@ class ThymioGame:
     # 处理出口提示二维码
     # ==========================
 
-    async def process_exit_hint(self):
+    async def process_exit_hint(self, qr_id="QR18"):
 
         success = await self.localize_from_qr(
-            "QR18"
+            qr_id
         )
 
         if not success:
             return False
 
-        self.ui.show_clue("QR18")
+        self.ui.show_clue(qr_id)
 
         self.set_expected_qr(
             "QR15"
@@ -2385,7 +2493,7 @@ class ThymioGame:
         if preferred is None:
 
             preferred = get_direction(
-                "QR18"
+                qr_id
             )
 
         return await self.find_free_direction(
@@ -2513,9 +2621,9 @@ class ThymioGame:
 
             return
 
-        if qr_id == "QR18":
+        if qr_id in ("QR18", "QR19"):
 
-            await self.process_exit_hint()
+            await self.process_exit_hint(qr_id)
 
             return
 
@@ -2915,6 +3023,27 @@ class ThymioGame:
 
         await self.robot.stop()
 
+        # A premature stop on QR4 -> QR5 must not trigger a blind detour.
+        if (self.fog_map.last_qr == "QR4"
+                and self.navigation.heading_valid
+                and self.navigation.heading == EAST):
+            self.set_expected_qr("QR5")
+            for attempt in range(2):
+                detection = await self.scan_near_qr(expected="QR5")
+                if self.cancelled():
+                    return False
+                if isinstance(detection, dict) and detection.get("id") == "QR5":
+                    success = await self.process_exploration_qr(detection)
+                    if not success and not self.error and not self.cancelled():
+                        await self.block("Não foi possível confirmar a navegação em QR5.")
+                    self.render()
+                    return success
+            await self.block(
+                "Percurso QR4 -> QR5 interrompido: QR5 não confirmado. "
+                "Robô parado, sem procurar outra direção."
+            )
+            return False
+
         detection = await self.scan_near_qr()
 
         if self.cancelled():
@@ -2999,7 +3128,10 @@ class ThymioGame:
         # 合法的 Frontier 探索允许在二维码定位之后选择方向
         if self.exploration.mode == "OBSERVE" and not self.relocalizing:
             print("A explorar uma nova passagem.")
-            success = await self.find_free_direction()
+            # 到达已知地图边界时，先检查当前方向，避免在畅通路口先右转。
+            success = await self.find_free_direction(
+                preferred=self.navigation.heading
+            )
             if not success:
                 return
         result = await self.advance_to_obstacle()
@@ -3016,6 +3148,29 @@ class ThymioGame:
     # ==========================
     # 游戏自主运行状态机
     # ==========================
+
+    async def seek_qr13_step(self):
+        # 不按时间估计的路口位置转向；前进至墙面后验证实际 QR13。
+        self.clear_path()
+        self.set_expected_qr("QR13")
+        if not self.navigation.heading_valid or self.navigation.heading != QR_HEADINGS["QR13"]:
+            await self.block("Orientação inválida no percurso até QR13.")
+            return
+        if not self.robot.can_scan_at_wall():
+            result = await self.advance_to_obstacle()
+            if result == CANCELLED or self.cancelled():
+                return
+            if result != OBSTACLE:
+                await self.block(f"Percurso até QR13 interrompido: {result}")
+                return
+        for attempt in range(2):
+            detection = await self.scan_near_qr(expected="QR13")
+            if self.cancelled():
+                return
+            if isinstance(detection, dict) and detection.get("id") == "QR13":
+                await self.start_mechanism()
+                return
+        await self.block("QR13 não confirmado. Verifique a imagem e o código na parede.")
 
     async def autonomous_step(self):
         if self.finished or self.error or self.cancelled():
@@ -3063,6 +3218,9 @@ class ThymioGame:
 
         if self.puzzle_active:
             await self.puzzle_step()
+            return
+        if self.seeking_qr13:
+            await self.seek_qr13_step()
             return
         if self.fog_map.has_key:
             if not self.exit_search_started:

@@ -1,0 +1,3 @@
+python -X utf8 test_motion_control.py
+python -X utf8 test_ui_process.py
+python -X utf8 -m unittest test_motion_io

@@ -169,6 +169,36 @@ Ferramentas adicionais:
 
 ## Diagnóstico
 
+### Comunicação e registo das rodas
+
+Cada execução cria um CSV em `motion_diagnostics/`. Inclui o alvo confirmado
+dos dois motores, as velocidades reportadas por `motor.left.speed` e
+`motor.right.speed`, a idade de cada leitura e erros de comunicação.
+Valores vazios indicam ausência de dados; valores antigos não são medições atuais.
+Na simulação, as velocidades são ideais e não representam ensaios físicos.
+O ficheiro é escrito numa thread separada, sem bloquear o controlo dos motores.
+
+Um comando recusado ou sem resposta em 1 segundo bloqueia novos movimentos.
+A paragem tenta enviar zero até três vezes, sem assumir sucesso antes da resposta.
+O TDM envia alterações de variáveis: um campo ausente conserva o último valor.
+Mais de 2 segundos sem qualquer mensagem de variáveis invalida a comunicação;
+a ausência isolada de `prox.horizontal` não significa perda de ligação.
+Os campos `*_age_s` indicam a idade da última atualização daquele valor;
+`stream_age_s` indica a idade da última mensagem do fluxo. Não se trata de
+um contador de amostras físicas: esta proteção não deteta um sensor individual
+congelado enquanto outras variáveis continuam a chegar. A aplicação
+fica bloqueada após uma falha: verificar a ligação e reiniciar a sessão.
+
+Ao sair normalmente, a aplicação envia zero e exige atividade do fluxo após
+o comando, com os últimos valores reportados das duas rodas próximos de zero.
+Valores iguais não precisam de ser retransmitidos. Se não conseguir confirmar,
+mostra um erro explícito.
+Isto não é um watchdog instalado no robô: encerramento forçado do processo,
+perda total de ligação ou alimentação do computador podem impedir a paragem.
+Se o robô continuar em movimento, desligá-lo pelo botão físico.
+
+Teste de falhas, sem hardware: `python -B -X utf8 -m unittest test_motion_io`.
+
 | Sintoma | Informação a verificar |
 | --- | --- |
 | O robô não é encontrado | Ligação ao TDM e disponibilidade do dispositivo |

@@ -1,5 +1,6 @@
 __pycache__/
 *.py[cod]
 /qr_diagnostics/
+/motion_diagnostics/
 /tmp/
 /qrcodes/backup_*/

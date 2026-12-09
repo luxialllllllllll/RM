@@ -37,6 +37,7 @@ from navigation import Navigation
 from path_planner import PathPlanner
 from puzzle import Puzzle, ALIGN_TOLERANCE
 from ui_process import ProcessGameUI as GameUI
+from motion_io import bounded
 
 from clues import (
     get_clue,
@@ -3328,7 +3329,7 @@ class ThymioGame:
     async def close(self):
         self.running = False
         try:
-            await self.robot.stop(force=True)
+            await self.robot.shutdown()
         finally:
             try:
                 if self.camera is not None:
@@ -3406,15 +3407,13 @@ async def main():
                     await game.close()
 
                 else:
-
-                    await node.set_variables({
-                        "motor.left.target": [0],
-                        "motor.right.target": [0]
-                    })
+                    await Robot(node).shutdown()
 
             finally:
 
-                await node.unlock()
+                result = await bounded(node.unlock())
+                if result is not None:
+                    print('Falha ao libertar Thymio:', result)
 
                 print(
                     "Thymio desconectado."

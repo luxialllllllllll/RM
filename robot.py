@@ -78,12 +78,12 @@ CELL_MOVE_TIME = 1.5
 TURN_90_TIME = 3.0
 BOX_RIGHT_TURN_90_TIME = 3.1 # Correct under-turn from BOX_right toward QR16 (west -> south).
 QR4_TURN_90_TIME = 3.0 # Correct under-turn on the north-to-east turn toward QR5.
-QR5_TURN_90_TIME = 3.0 # Reduce overshoot on the east-to-south turn toward QR7.
-QR7_TURN_90_TIME = 3.0 # Small correction for the south-to-east left turn toward QR8.
-QR8_TURN_90_TIME = 3.0
+QR5_TURN_90_TIME = 3.2 # Reduce overshoot on the east-to-south turn toward QR7.
+QR7_TURN_90_TIME = 3.2 # Small correction for the south-to-east left turn toward QR8.
+QR8_TURN_90_TIME = 3.2
 
 # Desired physical displacement; timing must be calibrated with the loaded box.
-PUSH_TARGET_DISTANCE_CM = 15.0
+PUSH_TARGET_DISTANCE_CM = 15.0 
 PUSH_TIME = 11.0  # Increased by 3 s after physical trials; actual distance needs measurement.
 RETREAT_TIME = 0.9
 
@@ -108,6 +108,7 @@ DECELERATION_STEP = 60
 
 # 减少传感器波动引起的速度变化
 SPEED_CHANGE_THRESHOLD = 10
+FORWARD_RECOVERY_DELAY = 0.20
 
 # 运动期间界面更新间隔
 MOTION_UPDATE_INTERVAL = 0.15
@@ -160,6 +161,7 @@ class Robot:
         self.emergency_stopped = False
 
         self.current_speed = 0
+        self.forward_recovery_until = 0.0
 
         self.last_update_time = 0.0
 
@@ -261,6 +263,7 @@ class Robot:
             self.last_command = (0, 0)
 
         self.current_speed = 0
+        self.forward_recovery_until = 0.0
 
 
     async def stop_and_wait(self, client):
@@ -608,6 +611,20 @@ class Robot:
     # 平滑前进
     # ==========================
 
+    def select_forward_speed(self, target_speed):
+        """Use the same acceleration ramp for both forward navigation paths."""
+        target_speed = max(0, int(target_speed))
+        now = monotonic()
+        if target_speed <= self.current_speed:
+            self.forward_recovery_until = now + FORWARD_RECOVERY_DELAY
+            return target_speed
+        if target_speed <= SLOW_SPEED:
+            self.forward_recovery_until = now + FORWARD_RECOVERY_DELAY
+            return min(target_speed, self.calculate_smooth_speed(target_speed))
+        if self.current_speed > 0 and now < self.forward_recovery_until:
+            return self.current_speed
+        return min(target_speed, self.calculate_smooth_speed(target_speed))
+
     async def smooth_forward(self, target_speed=None):
 
         if target_speed is None:
@@ -621,7 +638,7 @@ class Robot:
             return False
 
         # 加速平滑处理，减速立即服从传感器给出的速度上限。
-        speed = min(target_speed, self.calculate_smooth_speed(target_speed))
+        speed = self.select_forward_speed(target_speed)
 
         return await self.forward(speed)
 
@@ -1087,7 +1104,7 @@ class Robot:
                             self.latch_wall_stop()
                         self.set_motion_result(result, start)
                         return False
-                    command_left = command_right = target_speed
+                    command_left = command_right = self.select_forward_speed(target_speed)
                 # 转向、后退、推箱子保持原来的定时速度。
                 success = await self.move(
                     command_left,
@@ -1105,6 +1122,9 @@ class Robot:
 
                 if mode == "ROTATE":
                     self.rotation_started = True
+
+                if adaptive_front:
+                    self.current_speed = command_left
 
                 if motion_started is None:
                     motion_started = monotonic()

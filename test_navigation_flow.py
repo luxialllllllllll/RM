@@ -40,6 +40,42 @@ class TurnRobot:
 
 
 class FlowTests(unittest.TestCase):
+    def test_both_forward_paths_share_ramp_and_reject_speed_chatter(self):
+        for segmented in (True, False):
+            with self.subTest(segmented=segmented):
+                clock, commands = [0.0], []
+                node = SimpleNamespace(v=SimpleNamespace(prox=SimpleNamespace(horizontal=[0, 2000, 0, 0, 3499, 0, 0])))
+                async def send(payload):
+                    pair = (payload['motor.left.target'][0], payload['motor.right.target'][0])
+                    commands.append((clock[0], pair))
+                async def sleep(dt):
+                    clock[0] += dt
+                    if clock[0] >= .75:
+                        node.v.prox.horizontal[2] = motion.OBSTACLE_THRESHOLD
+                    else:
+                        node.v.prox.horizontal[4] = (
+                            3499 if int(round(clock[0] / .05)) % 2 == 0 else 3501
+                        ) if clock[0] < .35 else 0
+                node.set_variables = send
+                robot = motion.Robot(node)
+                client = SimpleNamespace(sleep=sleep)
+                with patch.object(motion, 'monotonic', lambda: clock[0]):
+                    if segmented:
+                        self.assertFalse(run(robot.move_cells(client, 1)))
+                    else:
+                        self.assertEqual(run(robot.move_until_obstacle(client)), motion.OBSTACLE)
+                self.assertEqual(robot.last_motion_result, motion.OBSTACLE)
+                self.assertEqual(commands[0][1], (40, 40))
+                self.assertTrue(all(left == right for _, (left, right) in commands))
+                moving = [(t, pair[0]) for t, pair in commands if pair != (0, 0)]
+                self.assertTrue(all(speed <= 50 for t, speed in moving if t < .45))
+                self.assertTrue(any(speed > 50 for t, speed in moving if t >= .45))
+                self.assertTrue(all(b[1] - a[1] <= motion.ACCELERATION_STEP
+                                    for a, b in zip(moving, moving[1:])))
+                self.assertLess(commands[-1][0], .81)
+                self.assertEqual(robot.last_command, (0, 0))
+                self.assertEqual(robot.current_speed, 0)
+
     def test_post_push_retreat_checks_clearance_with_bounded_pulses(self):
         for scenario, expected, count in (('clear', True, 1), ('improves', True, 3),
                                          ('stuck', False, 11), ('rear', False, 1),

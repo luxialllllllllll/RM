@@ -503,6 +503,8 @@ class VirtualNode:
     def __init__(self, world):
 
         self.world = world
+        self.listeners = set()
+        world.telemetry_node = self
 
         self.v = SimpleNamespace(
             prox=VirtualProximity(world)
@@ -513,7 +515,21 @@ class VirtualNode:
         variables
     ):
 
-        return True
+        self.publish_variables()
+
+    def add_variables_changed_listener(self, listener):
+        self.listeners.add(listener)
+
+    def remove_variables_changed_listener(self, listener):
+        self.listeners.discard(listener)
+
+    def publish_variables(self):
+        # Ideal wheel response in this simulator; not physical measurements.
+        values = {'prox.horizontal': list(self.v.prox.horizontal),
+                  'motor.left.speed': [self.world.left_motor],
+                  'motor.right.speed': [self.world.right_motor]}
+        for listener in tuple(self.listeners):
+            listener(self, values)
 
     async def set_variables(
         self,
@@ -559,7 +575,7 @@ class VirtualClient:
 
         return self.virtual_time
 
-    async def sleep(self, duration):
+    async def sleep(self, duration, wake=None):
 
         duration = max(
             0.0,
@@ -580,6 +596,11 @@ class VirtualClient:
             self.world.advance(dt)
 
             self.virtual_time += dt
+
+            if hasattr(self.world, 'telemetry_node'):
+                self.world.telemetry_node.publish_variables()
+            if wake is not None and wake():
+                break
 
             remaining -= dt
 
@@ -1000,6 +1021,7 @@ async def main():
     client = VirtualClient(world)
 
     node = VirtualNode(world)
+    node.thymio = client
 
     # 保存原有接口
 

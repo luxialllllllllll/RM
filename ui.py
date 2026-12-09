@@ -3264,6 +3264,22 @@ class GameUI:
 
 
     # ==========================
+    # 键盘辅助转向：按住 ← / →
+    # ==========================
+
+    def get_steer(self):
+
+        # 依赖 handle_events() 中的 pygame.event.get() 刷新按键状态；
+        # 需要游戏窗口处于焦点。两个键同时按下时不修正。
+        if self.closed or self.paused:
+            return 0
+
+        keys = pygame.key.get_pressed()
+
+        return int(keys[pygame.K_RIGHT]) - int(keys[pygame.K_LEFT])
+
+
+    # ==========================
     # 判断是否退出或取消运动
     # ==========================
 

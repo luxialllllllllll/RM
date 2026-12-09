@@ -244,6 +244,9 @@ class ThymioGame:
 
         self.camera = Camera()
         self.ui = GameUI()
+        # 自动前进时按住 ← / → 可微调方向（游戏窗口需处于焦点）
+        self.robot.steer_input = getattr(self.ui, "get_steer", None)
+        print("Correção manual: mantenha ← / → durante o avanço (janela do jogo em foco).")
         # 摄像头初始化可能阻塞传感器更新，先接收新读数再开始。
         await self.client.sleep(0.35)
 

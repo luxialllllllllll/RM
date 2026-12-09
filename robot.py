@@ -97,6 +97,17 @@ CONTROL_INTERVAL = 0.05
 
 AUTO_MOVEMENT = True
 
+# ==========================
+# 键盘辅助转向
+# ==========================
+
+# 自动前进时按住 ← / → 微调方向：一侧轮子加速、另一侧减速。
+# 只作用于普通前进，不影响旋转、后退、靠近箱子和推箱子；
+# 所有障碍物保护照常生效。
+STEER_ASSIST = True
+# 每侧轮子的速度变化量（SPEED=220 时约 12 度/秒）
+STEER_WHEEL_DELTA = 25
+
 
 # ==========================
 # 平滑运动参数
@@ -177,6 +188,38 @@ class Robot:
 
         # 前方停车后锁定扫码资格，实际再次移动时自动清除
         self.wall_stop_latched = False
+
+        # 键盘辅助转向：返回 -1（左）/ 0 / 1（右）的函数，由界面提供
+        self.steer_input = None
+        self.last_steer = 0
+
+
+    # ==========================
+    # 键盘辅助转向
+    # ==========================
+
+    def apply_steer(self, left, right):
+        """普通前进时按键盘输入给左右轮加上小的速度差。"""
+        steer = 0
+        if STEER_ASSIST and self.steer_input is not None and left == right > 0:
+            try:
+                steer = int(self.steer_input())
+            except Exception:
+                steer = 0
+            steer = max(-1, min(1, steer))
+
+        if steer != self.last_steer:
+            print({-1: "Correção manual: esquerda.",
+                   0: "Correção manual: terminada.",
+                   1: "Correção manual: direita."}[steer])
+            self.last_steer = steer
+
+        if steer == 0:
+            return left, right
+
+        # 向右：左轮加速、右轮减速；不允许任何一侧变成后退
+        delta = STEER_WHEEL_DELTA * steer
+        return max(0, left + delta), max(0, right - delta)
 
 
     # ==========================
@@ -281,7 +324,7 @@ class Robot:
 
     async def forward(self, speed=SPEED):
 
-        success = await self.move(speed, speed)
+        success = await self.move(*self.apply_steer(speed, speed))
 
         if success:
 
@@ -1108,11 +1151,16 @@ class Robot:
                         self.set_motion_result(result, start)
                         return False
                     command_left = command_right = self.select_forward_speed(target_speed)
-                # 转向、后退、推箱子保持原来的定时速度。
-                success = await self.move(
-                    command_left,
-                    command_right
-                )
+                # 转向、后退、推箱子保持原来的定时速度；普通前进可用键盘微调方向。
+                if mode == "FRONT":
+                    success = await self.move(
+                        *self.apply_steer(command_left, command_right)
+                    )
+                else:
+                    success = await self.move(
+                        command_left,
+                        command_right
+                    )
 
                 if not success:
 

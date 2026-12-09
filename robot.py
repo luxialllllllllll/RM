@@ -11,6 +11,7 @@ SPEED = 220
 TURN_SPEED = 70
 SLOW_SPEED = 50
 PUSH_SPEED = 60
+BOX_APPROACH_STEP_TIME = 0.50
 
 TURN_RETREAT_SPEED = 100
 TURN_RETREAT_TIME = 0.4
@@ -79,8 +80,9 @@ TURN_90_TIME = 3.0
 BOX_RIGHT_TURN_90_TIME = 3.1 # Correct under-turn from BOX_right toward QR16 (west -> south).
 QR4_TURN_90_TIME = 3.0 # Correct under-turn on the north-to-east turn toward QR5.
 QR5_TURN_90_TIME = 3.2 # Reduce overshoot on the east-to-south turn toward QR7.
-QR7_TURN_90_TIME = 3.2 # Small correction for the south-to-east left turn toward QR8.
-QR8_TURN_90_TIME = 3.2
+QR7_TURN_90_TIME = 3.0 # Small correction for the south-to-east left turn toward QR8.
+QR8_TURN_90_TIME = 2.8
+QR16_TURN_90_TIME = 3.1 # QR16: south-to-west right turn toward QR14.
 
 # Desired physical displacement; timing must be calibrated with the loaded box.
 PUSH_TARGET_DISTANCE_CM = 15.0 
@@ -728,6 +730,7 @@ class Robot:
         if cancelled is not None:
 
             return bool(cancelled())
+
 
         return False
 
@@ -2023,15 +2026,15 @@ class Robot:
     async def approach_box(
         self,
         client,
-        duration=0.15,
+        duration=BOX_APPROACH_STEP_TIME,
         cancelled=None,
         on_update=None
     ):
 
         # Called only after visual confirmation. A fixed short pulse bridges
         # the ordinary wall-stop threshold and the box-contact threshold.
-        if not isfinite(duration) or not 0 < duration <= 0.15:
-            raise ValueError("Aproximação da caixa limitada a 0.15 segundos.")
+        if not isfinite(duration) or not 0 < duration <= BOX_APPROACH_STEP_TIME:
+            raise ValueError(f"Aproximação da caixa limitada a {BOX_APPROACH_STEP_TIME:.2f} segundos.")
         return await self.timed_move(
             client,
             SLOW_SPEED,

@@ -27,7 +27,8 @@ from robot import (
     CANCELLED,
     BLOCKED,
     TIMEOUT,
-    PUSH_TIME
+    PUSH_TIME,
+    BOX_APPROACH_STEP_TIME
 )
 
 from camara import Camera
@@ -75,7 +76,7 @@ MAX_PUZZLE_ATTEMPTS = 2
 
 BOX_ALIGNMENT_ERROR = ALIGN_TOLERANCE
 
-AFTER_PUSH_RETREAT_TIME = 0.8
+AFTER_PUSH_RETREAT_TIME = 1.5
 
 EXIT_FORWARD_TIME = 2.0
 
@@ -1932,7 +1933,7 @@ class ThymioGame:
         )
 
         if self.expected_qr == "BOX_left":
-            # At most 1 second of low-speed approach, with visual checks
+            # At most 10 bounded low-speed approach pulses, with visual checks
             # before every pulse. Never use ordinary wall-avoidance here.
             for attempt in range(11):
                 if not await self.face_box_before_approach():
@@ -1946,7 +1947,7 @@ class ThymioGame:
                     await self.block("Caixa sem contacto após aproximação limitada.")
                     return
                 if not await self.robot.approach_box(
-                        self.client, duration=.1, cancelled=self.cancelled,
+                        self.client, duration=BOX_APPROACH_STEP_TIME, cancelled=self.cancelled,
                         on_update=self.motion_update):
                     await self.motion_failed("Aproximação à caixa interrompida.")
                     return

@@ -11,6 +11,7 @@ from robot import (
     QR4_TURN_90_TIME,
     QR7_TURN_90_TIME,
     QR8_TURN_90_TIME,
+    QR16_TURN_90_TIME,
     BOX_RIGHT_TURN_90_TIME,
     MAX_TURN_RETREATS,
     MAX_FORWARD_TIME,
@@ -411,6 +412,12 @@ class Navigation:
                 else QR5_TURN_90_TIME if qr5_right_turn
                 else QR7_TURN_90_TIME if at_qr7 and direction == "LEFT"
                 else BOX_RIGHT_TURN_90_TIME if at_box_right_left
+                else QR16_TURN_90_TIME if (
+                    self.position_valid
+                    and getattr(fog_map, "last_qr", None) == "QR16"
+                    and tuple(fog_map.robot_position) == QR_STOP_POSITIONS["QR16"]
+                    and self.heading == SOUTH and direction == "RIGHT"
+                )
                 else QR8_TURN_90_TIME if qr8_left_turn else None
             )
 

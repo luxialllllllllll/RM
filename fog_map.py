@@ -1467,6 +1467,11 @@ class FogMap:
 
         elif qr_id == "QR13":
 
+            # The one-row entrance (R9) lies between the vertical corridor
+            # and the mechanism room. Reveal it only after confirming QR13;
+            # do not mark it explored or promote the estimated approach trace.
+            self.unlock_region("R9", add_target=False, reward=False)
+
             if not self.mechanism_found:
 
                 self.start_mechanism()

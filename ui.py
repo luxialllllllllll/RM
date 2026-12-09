@@ -257,12 +257,14 @@ class GameUI:
 
         pygame.init()
 
-        self.screen = pygame.display.set_mode(
-            (
-                WINDOW_WIDTH,
-                WINDOW_HEIGHT
-            )
-        )
+        desktop_width, desktop_height = pygame.display.get_desktop_sizes()[0]
+        initial_scale = min(1.0, desktop_width * .9 / WINDOW_WIDTH,
+                            desktop_height * .85 / WINDOW_HEIGHT)
+        self.window = pygame.display.set_mode(
+            (max(1, int(WINDOW_WIDTH * initial_scale)),
+             max(1, int(WINDOW_HEIGHT * initial_scale))), pygame.RESIZABLE)
+        # Keep layout coordinates stable; fit the complete canvas to the window.
+        self.screen = pygame.Surface((WINDOW_WIDTH, WINDOW_HEIGHT)).convert()
 
         pygame.display.set_caption(
             "Escape Room Robótico Inteligente"
@@ -3187,7 +3189,7 @@ class GameUI:
             fog_map
         )
 
-        pygame.display.flip()
+        self.present()
 
         # 限制界面刷新频率
         # 机器人控制循环仍由主程序负责
@@ -3198,6 +3200,17 @@ class GameUI:
     # ==========================
     # 处理窗口事件
     # ==========================
+
+    def present(self):
+        width, height = self.window.get_size()
+        scale = min(width / WINDOW_WIDTH, height / WINDOW_HEIGHT)
+        size = (max(1, int(WINDOW_WIDTH * scale)),
+                max(1, int(WINDOW_HEIGHT * scale)))
+        self.window.fill(BACKGROUND)
+        canvas = (self.screen if size == self.screen.get_size()
+                  else pygame.transform.smoothscale(self.screen, size))
+        self.window.blit(canvas, ((width - size[0]) // 2, (height - size[1]) // 2))
+        pygame.display.flip()
 
     def handle_events(self):
 
@@ -3210,6 +3223,15 @@ class GameUI:
             if event.type == pygame.QUIT:
 
                 self.running = False
+
+            elif event.type == pygame.VIDEORESIZE:
+                self.window = pygame.display.set_mode(
+                    (max(1, event.w), max(1, event.h)), pygame.RESIZABLE)
+                self.present()
+
+            elif event.type == pygame.WINDOWSIZECHANGED:
+                self.window = pygame.display.get_surface()
+                self.present()
 
             elif event.type == pygame.KEYDOWN:
 

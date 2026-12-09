@@ -40,6 +40,20 @@ class TurnRobot:
 
 
 class FlowTests(unittest.TestCase):
+    def test_qr13_reveals_entrance_without_confirming_estimated_route(self):
+        from fog_map import UNKNOWN, EXPLORED
+        from regions import get_region_cells
+        fog = FogMap()
+        before = copy.deepcopy(fog.known_map)
+        self.assertEqual(before[5][19], UNKNOWN)
+        fog.process_qr('QR13')
+        for (x, y), value in get_region_cells('R9').items():
+            self.assertEqual(fog.known_map[y][x], value)
+            self.assertNotEqual(fog.known_map[y][x], EXPLORED)
+        self.assertNotIn((19, 5), fog.visited_path)
+        self.assertEqual(fog.known_map[6][19], before[6][19])
+        self.assertEqual(fog.known_map[2][28], before[2][28])
+
     def test_both_forward_paths_share_ramp_and_reject_speed_chatter(self):
         for segmented in (True, False):
             with self.subTest(segmented=segmented):
@@ -823,7 +837,7 @@ class FlowTests(unittest.TestCase):
         game.robot.approach_box = approach
         game.block = block
         run(game.puzzle_step())
-        self.assertEqual(calls, [.1] * 10 + ['blocked'])
+        self.assertEqual(calls, [motion.BOX_APPROACH_STEP_TIME] * 10 + ['blocked'])
 
     def test_stale_camera_cannot_confirm_final_alignment(self):
         from puzzle import Puzzle, ALIGN, ERROR

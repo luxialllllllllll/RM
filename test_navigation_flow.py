@@ -112,7 +112,7 @@ class FlowTests(unittest.TestCase):
                 result = run(nav.retreat_after_push(None, SimpleNamespace(get_proximity=values),
                                                    fog, duration=.5))
                 self.assertEqual(result, expected)
-                self.assertEqual(calls, [.5] + [.1] * (count - 1))
+                self.assertEqual(calls, [.5] + [.2] * (count - 1))
 
     def test_post_push_turn_skips_duplicate_retreat_keeps_rotation_guard(self):
         fog = FogMap()
